@@ -1,0 +1,7 @@
+data/
+.env
+node_modules/
+dist/
+__pycache__/
+certs/*.pem
+credentials.txt.rtf

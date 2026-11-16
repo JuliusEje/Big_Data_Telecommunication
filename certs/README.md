@@ -1,0 +1,1 @@
+Gebaut auf Firmenlaptop, welcher Z-Scaler verwendet, daher habe ich das Zertifikat gebraucht. 

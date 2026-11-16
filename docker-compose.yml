@@ -1,0 +1,139 @@
+# Flow: OpenCellID API -> ingest (Airflow) -> Hive/HDFS -> PySpark (also in Airflow) -> MongoDB -> backend -> frontend
+# Dev stack. For production images build with `target: prod` (see Dockerfiles).
+services:
+  mongo:
+    image: mongo:7.0   # 8.0+ crashes on Linux kernel >= 6.19 (SERVER-121912); the Docker Desktop VM uses one
+    # Cap memory: by default mongod sizes its cache from the Docker VM's RAM (~3 GB), which together with
+    # Hadoop/Hive/Spark got it killed during bulk upserts and the 2dsphere index build.
+    command: ["mongod", "--wiredTigerCacheSizeGB", "1"]
+    mem_limit: 2500m
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_DATABASE: ${MONGO_DB}
+    volumes:
+      - mongo_data:/data/db
+    ports:
+      - "127.0.0.1:27017:27017"   # localhost only; remove if not needed
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      target: dev
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      MONGO_DB: ${MONGO_DB}
+      MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
+    volumes:
+      - ./backend/src:/app/src
+    ports:
+      - "3000:3000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      target: dev
+    restart: unless-stopped
+    environment:
+      API_PROXY_TARGET: http://backend:3000
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/index.html:/app/index.html
+      - ./frontend/vite.config.js:/app/vite.config.js
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+  namenode:
+    image: apache/hadoop:3.4.1
+    user: root
+    restart: unless-stopped
+    # Format HDFS on first start only (the volume is empty then), then run the namenode.
+    command:
+      - bash
+      - -c
+      - '[ -f /tmp/hadoop-root/dfs/name/current/VERSION ] || hdfs namenode -format -nonInteractive; exec hdfs namenode'
+    env_file: ./hadoop/hadoop.env
+    volumes:
+      - namenode_data:/tmp/hadoop-root/dfs/name
+    ports:
+      - "127.0.0.1:9870:9870"   # HDFS web UI
+
+  datanode:
+    image: apache/hadoop:3.4.1
+    user: root
+    restart: unless-stopped
+    command: ["hdfs", "datanode"]
+    env_file: ./hadoop/hadoop.env
+    volumes:
+      - datanode_data:/tmp/hadoop-root/dfs/data
+    depends_on:
+      - namenode
+
+  hive:
+    build:
+      context: ./hive
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: hiveserver2
+      IS_RESUME: "true"          # schema is auto-created by DataNucleus, skip schematool
+      SERVICE_OPTS: "-Xmx1G"
+    volumes:
+      - hive_metastore:/opt/hive/metastore
+      - ./data:/data:ro        # source CSVs for `LOAD DATA LOCAL INPATH` (sql/raw_ingest.sql)
+    ports:
+      - "127.0.0.1:10000:10000"  # HiveServer2 (Thrift)
+      - "127.0.0.1:10002:10002"  # HiveServer2 web UI
+    depends_on:
+      - namenode
+      - datanode
+    healthcheck:
+      test: ["CMD-SHELL", "beeline -u 'jdbc:hive2://localhost:10000/;auth=noSasl' -e 'select 1' >/dev/null 2>&1"]
+      interval: 15s
+      timeout: 20s
+      retries: 20
+      start_period: 90s
+
+  ingest:
+    build:
+      context: ./ingest
+    restart: unless-stopped
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW_VAR_OPENCELLID_API_KEY: ${OPENCELLID_API_KEY}
+      # Airflow state (SQLite, logs) lives in a volume, separate from the baked-in dags/script.
+      AIRFLOW_HOME: /airflow_state
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
+      HIVE_HOST: hive
+      # Used by the Spark task (spark/jobs/hive_to_mongo.py)
+      MONGO_DB: ${MONGO_DB}
+      MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
+      # Behind a corporate proxy: mount your root CA and set SSL_CERT_FILE, e.g.
+      # SSL_CERT_FILE: /certs/corp-root.pem   (+ volume ./certs:/certs:ro)
+    volumes:
+      - ./data:/data
+      - ./spark/jobs:/opt/airflow/spark_jobs:ro
+      - ./ddl:/opt/airflow/ddl:ro
+      - ./sql:/opt/airflow/sql:ro
+      - ./certs:/certs:ro
+      - airflow_state:/airflow_state
+    ports:
+      - "8080:8080"
+
+volumes:
+  namenode_data:
+  datanode_data:
+  hive_metastore:
+  mongo_data:
+  airflow_state:

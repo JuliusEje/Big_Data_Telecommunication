@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<configuration>
+  <!-- Warehouse lives in HDFS -->
+  <property><name>hive.metastore.warehouse.dir</name><value>hdfs://namenode:8020/user/hive/warehouse</value></property>
+
+  <!-- Embedded Derby metastore, persisted in the hive_metastore volume.
+       Upgrade path: a standalone metastore service backed by Postgres. -->
+  <property><name>javax.jdo.option.ConnectionURL</name><value>jdbc:derby:;databaseName=/opt/hive/metastore/metastore_db;create=true</value></property>
+  <property><name>datanucleus.schema.autoCreateAll</name><value>true</value></property>
+  <property><name>hive.metastore.schema.verification</name><value>false</value></property>
+
+  <!-- The embedded Derby metastore has no column-stats tables: do not gather stats automatically -->
+  <property><name>hive.stats.autogather</name><value>false</value></property>
+  <property><name>hive.stats.column.autogather</name><value>false</value></property>
+
+  <!-- Dev: no SASL so PyHive can connect without compiling libsasl -->
+  <property><name>hive.server2.authentication</name><value>NOSASL</value></property>
+  <property><name>hive.server2.enable.doAs</name><value>false</value></property>
+
+  <!-- Run queries in-process (no YARN cluster in this stack) -->
+  <property><name>hive.execution.engine</name><value>tez</value></property>
+  <property><name>tez.local.mode</name><value>true</value></property>
+  <property><name>tez.runtime.optimize.local.fetch</name><value>true</value></property>
+  <property><name>hive.exec.mode.local.auto</name><value>true</value></property>
+</configuration>

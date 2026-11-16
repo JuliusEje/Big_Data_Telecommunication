@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Create/refresh the Hive tables from ddl/*.sql (one file per table, file name = table name),
+register new HDFS partitions (MSCK REPAIR TABLE) and print a row count per radio as a sanity check."""
+import os
+import re
+import sys
+from pathlib import Path
+
+from pyhive import hive
+
+DDL_DIR = Path(os.environ.get("DDL_DIR", "/opt/airflow/ddl"))
+
+
+def statements(sql_file):
+    text = "\n".join(l for l in sql_file.read_text().splitlines() if not l.strip().startswith("--"))
+    return [s.strip() for s in text.split(";") if s.strip()]
+
+
+def main():
+    cur = hive.Connection(host=os.environ.get("HIVE_HOST", "hive"), port=10000,
+                          username="hive", auth="NOSASL").cursor()
+    cur.execute("CREATE DATABASE IF NOT EXISTS telecom")
+    files = sorted(DDL_DIR.glob("*.sql"))
+    if not files:
+        sys.exit(f"no .sql files in {DDL_DIR}")
+    for f in files:
+        for stmt in statements(f):
+            cur.execute(stmt)
+        if re.search(r"PARTITIONED\s+BY", f.read_text(), re.I):
+            cur.execute(f"MSCK REPAIR TABLE telecom.{f.stem}")
+        print(f"applied {f.name}", flush=True)
+
+    cur.execute("SELECT radio, COUNT(*) FROM telecom.cell_towers_final GROUP BY radio ORDER BY radio")
+    for radio, n in cur.fetchall():
+        print(f"  final {radio}: {n}")
+
+
+if __name__ == "__main__":
+    main()
