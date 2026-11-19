@@ -85,10 +85,10 @@ def fetch(token, dl_type, filename, dest, timeout=120):
     return "ok"
 
 
-def unpack(gz_path):
+def unpack(gz_path, force=False):
     """Decompress x.csv.gz -> x.csv (streamed, so large files are fine)."""
     out = gz_path.with_suffix("")  # strips .gz
-    if out.exists():
+    if out.exists() and not force:
         print(f"  already unpacked: {out.name}")
         return out
     tmp = out.with_suffix(out.suffix + ".part")
@@ -108,6 +108,8 @@ def main():
     p.add_argument("--date", type=dt.date.fromisoformat, help="diff date, YYYY-MM-DD (default: yesterday UTC)")
     p.add_argument("--no-unpack", action="store_true", help="keep only the .gz files")
     p.add_argument("--delete-gz", action="store_true", help="remove the .gz after unpacking")
+    p.add_argument("--force", action="store_true",
+                   help="download again even if the file already exists (fresh full dump)")
     args = p.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -115,7 +117,7 @@ def main():
     def finish(gz):
         if args.no_unpack:
             return
-        unpack(gz)
+        unpack(gz, force=args.force)
         if args.delete_gz:
             gz.unlink()
 
@@ -129,7 +131,7 @@ def main():
         diff_dir = args.out / "diff"
         diff_dir.mkdir(parents=True, exist_ok=True)
         dest = diff_dir / name
-        if dest.exists():
+        if dest.exists() and not args.force:
             print(f"Already downloaded: {dest}")
         else:
             need_token()
@@ -142,7 +144,7 @@ def main():
 
     if args.mode == "full":
         dest = args.out / "cell_towers.csv.gz"
-        if dest.exists():
+        if dest.exists() and not args.force:
             print(f"Already downloaded: {dest}")
         else:
             need_token()

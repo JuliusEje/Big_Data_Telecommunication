@@ -30,7 +30,7 @@ public final class RawToFinal {
             "OPENCELLID_HDFS_BASE", "hdfs://namenode:8020/user/hadoop/opencellid");
     private static final String RAW = BASE + "/raw";
     private static final String FINAL = BASE + "/final";
-    private static final String[] RAW_COLS = {"mcc", "net", "area", "cell", "unit", "lon", "lat", "range",
+    static final String[] RAW_COLS = {"mcc", "net", "area", "cell", "unit", "lon", "lat", "range",
             "samples", "changeable", "created", "updated", "averagesignal"};
     // Same value rules as the MongoDB validator (ddl/mongo/cell_towers.schema.json)
     private static final Object[] RADIOS = {"GSM", "UMTS", "LTE", "NR", "CDMA"};
@@ -44,17 +44,8 @@ public final class RawToFinal {
         return when(v.geq(0), v).otherwise(lit(0)).alias(name);
     }
 
-    public static void main(String[] args) {
-        SparkSession spark = SparkSession.builder().appName("raw_to_final_java")
-                .config("spark.sql.sources.partitionColumnTypeInference.enabled", "false").getOrCreate();
-
-        StructType schema = new StructType(Arrays.stream(RAW_COLS)
-                .map(c -> DataTypes.createStructField(c, DataTypes.StringType, true))
-                .toArray(StructField[]::new));
-        // radio + batch come from folder names
-        Dataset<Row> raw = spark.read().schema(schema).option("basePath", RAW).csv(RAW);
-        long rawRows = raw.count();
-
+    /** RAW rows (all STRING, plus radio + batch) -> FINAL rows: typed, cleaned, one row per cell. */
+    static Dataset<Row> buildFinal(Dataset<Row> raw) {
         Dataset<Row> typed = raw.select(
                 col("radio"), col("batch"),
                 col("mcc").cast("int").alias("mcc"),
@@ -80,8 +71,24 @@ public final class RawToFinal {
         Column isDiff = col("batch").startsWith("diff-").cast("int");
         WindowSpec w = Window.partitionBy("radio", "mcc", "net", "area", "cell")
                 .orderBy(col("updated").desc_nulls_last(), batchDate.desc(), isDiff.desc());
-        Dataset<Row> fin = valid.withColumn("_rn", row_number().over(w)).filter("_rn = 1").drop("_rn", "batch");
+        return valid.withColumn("_rn", row_number().over(w)).filter("_rn = 1").drop("_rn", "batch");
+    }
 
+    static StructType rawSchema() {
+        return new StructType(Arrays.stream(RAW_COLS)
+                .map(c -> DataTypes.createStructField(c, DataTypes.StringType, true))
+                .toArray(StructField[]::new));
+    }
+
+    public static void main(String[] args) {
+        SparkSession spark = SparkSession.builder().appName("raw_to_final_java")
+                .config("spark.sql.sources.partitionColumnTypeInference.enabled", "false").getOrCreate();
+
+        // radio + batch come from folder names
+        Dataset<Row> raw = spark.read().schema(rawSchema()).option("basePath", RAW).csv(RAW);
+        long rawRows = raw.count();
+
+        Dataset<Row> fin = buildFinal(raw);
         fin.repartition(col("radio")).sortWithinPartitions("mcc", "net", "area", "cell")
                 .write().mode(SaveMode.Overwrite).partitionBy("radio").parquet(FINAL);
 

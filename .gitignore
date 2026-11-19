@@ -6,3 +6,4 @@ __pycache__/
 certs/*.pem
 credentials.txt.rtf
 spark/java/target/
+.pytest_cache/
