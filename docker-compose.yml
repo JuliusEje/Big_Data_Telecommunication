@@ -139,6 +139,7 @@ services:
       - ./spark/jobs:/opt/airflow/spark_jobs:ro
       - ./ddl:/opt/airflow/ddl:ro
       - ./sql:/opt/airflow/sql:ro
+      - ./tests:/opt/airflow/tests:ro
       - ./certs:/certs:ro
       - airflow_state:/airflow_state
     ports:

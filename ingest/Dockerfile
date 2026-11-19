@@ -11,7 +11,8 @@ ENV JAVA_HOME=/usr/lib/jvm/default-java
 
 # pyhive+thrift: talk to HiveServer2 (NOSASL needs no libsasl).
 # pyspark (+ Java above) and pymongo: run the Hive -> MongoDB Spark job from Airflow in local mode.
-RUN pip install --no-cache-dir pyhive thrift pyspark==3.5.3 pymongo
+# pytest: tests/ (docker compose exec ingest python -m pytest /opt/airflow/tests)
+RUN pip install --no-cache-dir pyhive thrift pyspark==3.5.3 pymongo pytest
 
 COPY --chown=airflow:root download_opencellid.py apply_ddl.py run_sql.py /opt/airflow/ingest/
 COPY --chown=airflow:root dags/ /opt/airflow/dags/

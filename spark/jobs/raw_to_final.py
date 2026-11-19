@@ -31,14 +31,8 @@ def non_negative(col):
     return F.when(v >= 0, v).otherwise(F.lit(0)).alias(col)  # NULL (missing/non-numeric) -> 0 as well
 
 
-def main():
-    spark = (SparkSession.builder.appName("raw_to_final")
-             .config("spark.sql.sources.partitionColumnTypeInference.enabled", "false").getOrCreate())
-
-    schema = StructType([StructField(c, StringType()) for c in RAW_COLS])
-    raw = spark.read.schema(schema).option("basePath", RAW).csv(RAW)  # radio + batch come from folder names
-    raw_rows = raw.count()
-
+def build_final(raw):
+    """RAW rows (all STRING, plus radio + batch) -> FINAL rows: typed, cleaned, one row per cell."""
     typed = raw.select(
         "radio", "batch",
         F.col("mcc").cast("int").alias("mcc"),
@@ -68,8 +62,18 @@ def main():
     is_diff = F.col("batch").startswith("diff-").cast("int")
     w = Window.partitionBy("radio", "mcc", "net", "area", "cell").orderBy(
         F.col("updated").desc_nulls_last(), batch_date.desc(), is_diff.desc())
-    final = (valid.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn", "batch"))
+    return valid.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn", "batch")
 
+
+def main():
+    spark = (SparkSession.builder.appName("raw_to_final")
+             .config("spark.sql.sources.partitionColumnTypeInference.enabled", "false").getOrCreate())
+
+    schema = StructType([StructField(c, StringType()) for c in RAW_COLS])
+    raw = spark.read.schema(schema).option("basePath", RAW).csv(RAW)  # radio + batch come from folder names
+    raw_rows = raw.count()
+
+    final = build_final(raw)
     (final.repartition("radio").sortWithinPartitions("mcc", "net", "area", "cell")
           .write.mode("overwrite").partitionBy("radio").parquet(FINAL))
 

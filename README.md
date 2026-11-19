@@ -75,10 +75,14 @@ Eine Zelle ist eindeutig durch **(radio, mcc, net, area, cell)** identifiziert.
 
 ### 2.3 Vorgehen bei der Datenbeschaffung
 
-1. **Initial Load (einmalig):** Der DAG `opencellid_full_load` lädt den Full-Dump als Baseline.
-2. **Delta Load (täglich):** Der DAG `opencellid_daily_diff` lädt jeden Tag das Diff des Vortags
-   (`{{ ds }}`) und mergt es in den Datenbestand.
-3. Alle gelieferten Dateien bleiben im RAW-Layer erhalten (eigene Partition `batch=` pro Lieferung),
+Ein einziger DAG `opencellid` übernimmt beides automatisch:
+
+1. **Initial Load (automatisch):** Enthält der RAW-Layer noch keinen Full-Dump (`batch=full-*`), z. B. beim
+   allerersten Lauf, lädt der DAG zuerst `cell_towers.csv.gz` als Baseline.
+2. **Delta Load (täglich):** Jeder Lauf lädt das Diff des Vortags (`{{ ds }}`) und mergt es in den Datenbestand.
+3. **Neue Baseline (optional):** Mit dem Parameter `full_reload = true` („Trigger DAG w/ config“) wird
+   ein aktueller Full-Dump neu heruntergeladen, auch wenn schon einer vorhanden ist.
+4. Alle gelieferten Dateien bleiben im RAW-Layer erhalten (eigene Partition `batch=` pro Lieferung),
    d. h. der FINAL-Layer kann jederzeit vollständig aus RAW neu berechnet werden.
 
 ---
@@ -126,42 +130,27 @@ MongoDB-Indizes (bei jedem Lauf in `spark/jobs/final_to_mongo.py` auf der Stagin
 
 ### 4.1 DAGs
 
-| DAG | Datei | Schedule | Zweck |
+| DAG | Datei | Schedule | Parameter |
 |---|---|---|---|
-| `opencellid_full_load` | [`ingest/dags/airflow_dag_opencellid_full.py`](ingest/dags/airflow_dag_opencellid_full.py) | manuell (`schedule=None`) | Initial Load / neue Baseline aus `cell_towers.csv.gz` |
-| `opencellid_daily_diff` | [`ingest/dags/airflow_dag_opencellid.py`](ingest/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | Diff des Vortags laden und einmergen |
-
-Beide DAGs haben dieselbe Task-Kette, sie unterscheiden sich nur in der Eingabedatei und im Batch-Namen:
+| `opencellid` | [`ingest/dags/airflow_dag_opencellid.py`](ingest/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | `full_reload` (boolean, Standard `false`) |
 
 ```
-download_full / download_diff ─► hive_ddl ─► raw_ingest ─► raw_to_final ─► hive_final_partitions ─► final_to_mongo
+                                ┌─► download_full ─► raw_ingest_full ─┐   (nur ohne Baseline oder bei full_reload)
+hive_ddl ─► check_baseline ─────┤                                     ├─► download_diff ─► raw_ingest_diff ─► raw_to_final ─► hive_final_partitions ─► final_to_mongo
+                                └─────────────────────────────────────┘   (Normalfall: nur Delta)
 ```
+
+`check_baseline` ist ein Branch: Der nicht gewählte Zweig wird übersprungen (*skipped*), `download_diff`
+läuft in beiden Fällen (`trigger_rule = none_failed_min_one_success`).
 
 Verpasste Tage werden nachgeholt (`catchup=True`), immer nur ein Lauf gleichzeitig (`max_active_runs=1`).
-Fehlerbehandlung im täglichen DAG: 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet
-veröffentlicht), `execution_timeout` 1 h pro Task, `dagrun_timeout` 3 h.
+Fehlerbehandlung: 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet veröffentlicht),
+`download_full` ohne Retry (jeder Versuch zählt zum API-Tageslimit), `execution_timeout` 2 h pro Task,
+`dagrun_timeout` 4 h.
 
 ### 4.2 Tasks, Zweck und Business Rules
 
-#### Task 1 – `download_full` / `download_diff`
-
-| | |
-|---|---|
-| Operator | `BashOperator` |
-| Skript | [`ingest/download_opencellid.py`](ingest/download_opencellid.py) (`--mode full` bzw. `--mode diff --date {{ ds }}`) |
-| Eingabe | OpenCellID-API |
-| Ausgabe | `/data/cell_towers.csv(.gz)` bzw. `/data/diff/OCID-diff-cell-export-<ds>-T000000.csv(.gz)` |
-
-Business Rules:
-- **Idempotent:** existiert die Datei schon, wird nicht erneut heruntergeladen (schont das API-Tageslimit).
-- Download erst in eine `.part`-Datei, danach atomares Umbenennen → keine halben Dateien bei Abbruch.
-- Die Antwort muss mit der gzip-Signatur (`1f 8b`) beginnen, sonst ist es eine Fehlermeldung der API → Task schlägt fehl.
-- HTTP 404 / leere Antwort → Diff noch nicht veröffentlicht → Task schlägt fehl → Airflow-Retry.
-- HTTP 401/403 (Key ungültig / Kontingent erschöpft) und 429 (Rate Limit) werden mit klarer Meldung abgebrochen.
-- Entpacken per Streaming (`.csv.gz` → `.csv`), damit auch große Dateien wenig RAM brauchen.
-- API-Key kommt ausschließlich aus der Airflow-Variable `OPENCELLID_API_KEY`.
-
-#### Task 2 – `hive_ddl`
+#### Task 1 – `hive_ddl`
 
 | | |
 |---|---|
@@ -173,13 +162,46 @@ Business Rules:
 - Für partitionierte Tabellen wird `MSCK REPAIR TABLE` ausgeführt, damit neue HDFS-Ordner als Partitionen registriert werden.
 - Gibt zur Kontrolle die Zeilenanzahl pro Radio aus `cell_towers_final` aus.
 
-#### Task 3 – `raw_ingest`
+#### Task 2 – `check_baseline`
+
+| | |
+|---|---|
+| Operator | `@task.branch` (Python, PyHive) |
+| Eingabe | `SHOW PARTITIONS telecom.cell_towers_raw`, Parameter `full_reload` |
+| Ausgabe | nächster Task: `download_full` oder `download_diff` |
+
+Business Rules:
+- `full_reload = true` → `download_full` (neue Baseline erzwungen).
+- Keine RAW-Partition `batch=full-*` vorhanden → `download_full` (Initial Load, z. B. erster Lauf oder leeres HDFS).
+- Sonst → `download_diff` (normaler täglicher Delta Load); der Full-Zweig wird übersprungen.
+
+#### Task 3 – `download_full` / `download_diff`
+
+| | |
+|---|---|
+| Operator | `BashOperator` |
+| Skript | [`ingest/download_opencellid.py`](ingest/download_opencellid.py) (`--mode full [--force]` bzw. `--mode diff --date {{ ds }}`) |
+| Eingabe | OpenCellID-API |
+| Ausgabe | `/data/cell_towers.csv(.gz)` bzw. `/data/diff/OCID-diff-cell-export-<ds>-T000000.csv(.gz)` |
+
+Business Rules:
+- **Idempotent:** existiert die Datei schon, wird nicht erneut heruntergeladen (schont das API-Tageslimit).
+  Ausnahme: bei `full_reload` wird `--force` übergeben, dann werden Full-Dump und entpackte CSV neu geholt.
+  Schlägt der erneute Download fehl, bleibt die alte Datei unverändert (Download in `.part`-Datei).
+- Download erst in eine `.part`-Datei, danach atomares Umbenennen → keine halben Dateien bei Abbruch.
+- Die Antwort muss mit der gzip-Signatur (`1f 8b`) beginnen, sonst ist es eine Fehlermeldung der API → Task schlägt fehl.
+- HTTP 404 / leere Antwort → Diff noch nicht veröffentlicht → Task schlägt fehl → Airflow-Retry.
+- HTTP 401/403 (Key ungültig / Kontingent erschöpft) und 429 (Rate Limit) werden mit klarer Meldung abgebrochen.
+- Entpacken per Streaming (`.csv.gz` → `.csv`), damit auch große Dateien wenig RAM brauchen.
+- API-Key kommt ausschließlich aus der Airflow-Variable `OPENCELLID_API_KEY`.
+
+#### Task 4 – `raw_ingest_full` / `raw_ingest_diff`
 
 | | |
 |---|---|
 | Operator | `BashOperator` |
 | Skript | [`ingest/run_sql.py`](ingest/run_sql.py) führt [`sql/raw_ingest.sql`](sql/raw_ingest.sql) aus (HiveQL über PyHive) |
-| Parameter | `input` = Pfad der CSV, `batch` = `full-<ds>` bzw. `diff-<ds>` |
+| Parameter | `input` = Pfad der CSV, `batch` = `full-<Downloaddatum>` bzw. `diff-<ds>` |
 | Ausgabe | `telecom.cell_towers_raw`, Partition `radio=<R>/batch=<batch>` |
 
 Ablauf:
@@ -192,9 +214,12 @@ Business Rules:
 - Zeilen ohne gültiges `radio` (Regex `^[A-Za-z0-9_]{1,10}$`) werden verworfen, da sie keiner Partition zugeordnet werden können.
 - Kopfzeile wird über `skip.header.line.count=1` übersprungen.
 - **Idempotent:** ein erneuter Lauf desselben Batches überschreibt nur dessen Partitionen, andere Batches bleiben erhalten (Historie).
+- Der Batch-Name des Full-Dumps ist das **tatsächliche Downloaddatum** (Änderungszeit von
+  `cell_towers.csv.gz`), nicht das Laufdatum. So trägt ein wiederverwendeter, älterer Dump nie ein
+  falsches, neueres Datum, und die Tie-Break-Regel in `raw_to_final` (neuere Lieferung gewinnt) bleibt korrekt.
 - `run_sql.py` lässt als Parameterwerte nur `[A-Za-z0-9_./:=-]` zu → keine SQL-Injection über Parameter.
 
-#### Task 4 – `raw_to_final`
+#### Task 5 – `raw_to_final`
 
 | | |
 |---|---|
@@ -224,17 +249,17 @@ Business Rules:
 7. Der FINAL-Layer wird bei jedem Lauf vollständig neu geschrieben (`mode("overwrite")`) → idempotent.
 8. Log-Ausgabe: Anzahl RAW-Zeilen, FINAL-Zeilen und entfernte Zeilen (Duplikate + ungültige).
 
-#### Task 5 – `hive_final_partitions`
+#### Task 6 – `hive_final_partitions`
 
 | | |
 |---|---|
-| Skript | [`ingest/apply_ddl.py`](ingest/apply_ddl.py) (wie Task 2) |
+| Skript | [`ingest/apply_ddl.py`](ingest/apply_ddl.py) (wie Task 1) |
 
 Zweck: Nach dem Neuschreiben des FINAL-Layers werden die Partitionen per `MSCK REPAIR TABLE` in Hive
 registriert, sodass `telecom.cell_towers_final` sofort abfragbar ist. Die ausgegebene Zeilenanzahl pro
 Radio dient als Plausibilitätskontrolle.
 
-#### Task 6 – `final_to_mongo`
+#### Task 7 – `final_to_mongo`
 
 | | |
 |---|---|
@@ -366,7 +391,7 @@ auch wenn in der Regel nur ein Sektor in Richtung des Punkts strahlt. Daten zur 
 Das Ergebnis ist daher eine Abschätzung.
 
 Alle Stellschrauben (Schwellwerte, Gewichte) stehen als Konstanten am Anfang von `scoring.js`.
-Unit-Tests: `node --test src/lib/scoring.test.js` (9 Tests).
+Unit-Tests: `npm test` im Backend (9 Tests, siehe Abschnitt 10).
 
 Beispielantwort:
 
@@ -408,7 +433,8 @@ docker compose up --build
 | http://localhost:5173 | Frontend |
 
 Ablauf der Präsentation:
-1. In Airflow `opencellid_full_load` einmal auslösen (bzw. `opencellid_daily_diff` für die Demo).
+1. In Airflow den DAG `opencellid` auslösen. Beim ersten Lauf lädt er automatisch zuerst den Full-Dump,
+   danach nur noch das Diff (für eine frische Baseline: „Trigger DAG w/ config“ mit `{"full_reload": true}`).
 2. Während der Ausführung: Datenquelle, Layer und Tasks anhand dieser Dokumentation erklären;
    in der HDFS-UI die Partitionen `raw/radio=*/batch=*` und `final/radio=*` zeigen.
 3. Danach im Frontend eine Koordinate eingeben und **Check Cell Coverage!** drücken.
@@ -423,8 +449,7 @@ SELECT radio, COUNT(*) FROM telecom.cell_towers_final GROUP BY radio;
 ## 8. Projektstruktur (alle abzugebenden Dateien)
 
 ```
-ingest/dags/airflow_dag_opencellid_full.py   DAG Initial Load
-ingest/dags/airflow_dag_opencellid.py        DAG täglicher Delta Load
+ingest/dags/airflow_dag_opencellid.py        DAG (Initial Load automatisch + täglicher Delta Load)
 ingest/download_opencellid.py                Download-Skript (OpenCellID-API)
 ingest/run_sql.py                            führt HiveQL-Dateien über PyHive aus
 ingest/apply_ddl.py                          legt Hive-Tabellen an, MSCK REPAIR
@@ -435,6 +460,7 @@ ddl/cell_towers_stage.sql                    DDL Stage-Tabelle
 ddl/cell_towers_raw.sql                      DDL RAW-Tabelle
 ddl/cell_towers_final.sql                    DDL FINAL-Tabelle
 ddl/mongo/cell_towers.schema.json            MongoDB-Schema (Validator)
+tests/                                       pytest: raw_to_final, Download-Skript, DAG
 backend/                                     Express-API
 frontend/                                    React-Frontend
 docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
@@ -458,7 +484,21 @@ Kontrolle: `docker compose exec namenode hdfs fsck /user/hadoop/opencellid` → 
 *Under-replicated blocks: 0*. Bereits vorhandene Dateien wurden einmalig mit
 `hdfs dfs -setrep -R -w 2 /user/hadoop/opencellid` umgestellt.
 
-## 10. Grenzen und mögliche Erweiterungen
+## 10. Tests
+
+| Bereich | Datei | Geprüft |
+|---|---|---|
+| FINAL-Layer | [`tests/test_raw_to_final.py`](tests/test_raw_to_final.py) | Typisierung, alle Bereinigungsregeln (inkl. Grenzwerte), `range`/`samples` → 0, Deduplizierung inkl. aller Tie-Breaks (neuestes `updated`, neueres Lieferdatum, Diff vor Full-Dump am selben Tag) |
+| Download | [`tests/test_download_opencellid.py`](tests/test_download_opencellid.py) | vorhandene Datei wird nicht erneut geladen, `--force` lädt und entpackt neu, nicht veröffentlichtes Diff lässt den Task fehlschlagen |
+| DAG | [`tests/test_dag.py`](tests/test_dag.py) | DAG lädt fehlerfrei, Task-Kette, Branch-Entscheidung von `check_baseline` (erster Lauf, nur Diffs, Normalfall, `full_reload`), `--force` nur bei `full_reload`, Batch-Name = Downloaddatum |
+| Abdeckungsregel | [`backend/src/lib/scoring.test.js`](backend/src/lib/scoring.test.js) | alle Faktoren und Schwellwerte der Bewertung |
+
+```bash
+docker compose exec ingest python -m pytest /opt/airflow/tests   # 37 Tests (PySpark im Local Mode)
+docker compose exec backend npm test                              # 9 Tests
+```
+
+## 11. Grenzen und mögliche Erweiterungen
 
 - Entwicklungs-Setup: alles auf einem Rechner (beide DataNodes teilen sich dieselbe Festplatte), Hive mit eingebettetem Derby-Metastore ohne
   Authentifizierung, Airflow `standalone` mit SQLite, Spark im Local Mode.
@@ -468,13 +508,13 @@ Kontrolle: `docker compose exec namenode hdfs fsck /user/hadoop/opencellid` → 
   Regeln automatisch auch auf alte Daten wirken. Ein rein inkrementeller Load wäre schneller, würde aber
   nicht mehr gültige Zellen in MongoDB zurücklassen.
 - Der Collection-Swap setzt voraus, dass `cell_towers` nur gelesen wird, und eignet sich nur, solange der
-  Komplett-Neuaufbau schnell genug ist. Trade-offs und Alternative (inkrementeller Load): siehe Task 6.
+  Komplett-Neuaufbau schnell genug ist. Trade-offs und Alternative (inkrementeller Load): siehe Task 7.
 - Bei OpenCellID gelöschte Zellen werden nicht entfernt, weil die Diffs nur Neuzugänge/Änderungen enthalten
   und solche Zellen daher auch im FINAL-Layer bleiben.
 - `catchup=True` + `max_active_runs=1`: War die Umgebung mehrere Tage aus, legt der Scheduler beim
   Neustart für jeden verpassten Tag einen eigenen Lauf an und arbeitet sie nacheinander ab (nie parallel,
   da alle Läufe dieselbe Stage-Tabelle und denselben FINAL-Layer nutzen). Catchup füllt nur Lücken *nach*
-  dem letzten geplanten Lauf; ältere Lücken: `airflow dags backfill -s <von> -e <bis> opencellid_daily_diff`.
+  dem letzten geplanten Lauf; ältere Lücken: `airflow dags backfill -s <von> -e <bis> opencellid`.
   Ältere Diffs sind bei OpenCellID evtl. nicht mehr verfügbar und jeder Download zählt zum Tageslimit des API-Keys.
 - `range` ist eine Schätzung aus Crowd-Sourcing-Messungen, keine echte Funkplanung. Das Ergebnis ist daher
   eine Abschätzung, keine garantierte Netzqualität.
