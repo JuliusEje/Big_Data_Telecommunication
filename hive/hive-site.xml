@@ -13,6 +13,10 @@
   <property><name>hive.stats.autogather</name><value>false</value></property>
   <property><name>hive.stats.column.autogather</name><value>false</value></property>
 
+  <!-- HDFS replication is chosen by the writing client: Hive writes RAW, so it needs the value too.
+       Must be set here: in core-site.xml it would be overridden by hdfs-default.xml (= 3). -->
+  <property><name>dfs.replication</name><value>2</value></property>
+
   <!-- Dev: no SASL so PyHive can connect without compiling libsasl -->
   <property><name>hive.server2.authentication</name><value>NOSASL</value></property>
   <property><name>hive.server2.enable.doAs</name><value>false</value></property>

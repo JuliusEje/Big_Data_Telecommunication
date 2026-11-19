@@ -25,7 +25,7 @@ Alle Komponenten laufen in Docker Compose.
 | Komponente | Technologie | Container |
 |---|---|---|
 | Orchestrierung | Apache Airflow 2.10 (`standalone`) | `ingest` |
-| Verteiltes Dateisystem | HDFS (Hadoop 3.4.1, NameNode + DataNode) | `namenode`, `datanode` |
+| Verteiltes Dateisystem | HDFS (Hadoop 3.4.1, 1 NameNode + 2 DataNodes, Replikationsfaktor 2) | `namenode`, `datanode`, `datanode2` |
 | SQL auf HDFS | Apache Hive 4.0 (HiveServer2, Tez Local Mode) | `hive` |
 | Transformation | PySpark 3.5 (Local Mode im Airflow-Container) | `ingest` |
 | Endnutzer-Datenbank | MongoDB 7.0 | `mongo` |
@@ -354,7 +354,7 @@ docker compose up --build
 | URL | Dienst |
 |---|---|
 | http://localhost:8080 | Airflow (User `admin`, Passwort: `docker compose exec ingest cat /airflow_state/standalone_admin_password.txt`) |
-| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen) |
+| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen; unter *Datanodes* beide DataNodes, bei jeder Datei *Replication 2*) |
 | http://localhost:10002 | HiveServer2-Web-UI |
 | http://localhost:3000/api/health | Backend |
 | http://localhost:5173 | Frontend |
@@ -392,9 +392,27 @@ frontend/                                    React-Frontend
 docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 ```
 
-## 9. Grenzen und mögliche Erweiterungen
+## 9. Replikation (HDFS)
 
-- Entwicklungs-Setup: Single-Node-HDFS (Replikation 1), Hive mit eingebettetem Derby-Metastore ohne
+HDFS läuft mit **zwei DataNodes** und **Replikationsfaktor 2**: Jeder Block liegt auf beiden DataNodes,
+d. h. ein DataNode kann ausfallen, ohne dass Daten verloren gehen.
+
+Wichtig: Den Replikationsfaktor legt in HDFS der **schreibende Client** fest, nicht der NameNode. Deshalb ist
+`dfs.replication=2` an drei Stellen gesetzt:
+
+| Wer schreibt | Was | Einstellung |
+|---|---|---|
+| HDFS-Container | Standard für alle HDFS-Befehle | `hadoop/hadoop.env` |
+| Hive (HiveServer2) | RAW-Layer (`raw_ingest`) | `hive/hive-site.xml` (in `core-site.xml` würde es von `hdfs-default.xml` = 3 überschrieben) |
+| Spark | FINAL-Layer (`raw_to_final`) | `--conf spark.hadoop.dfs.replication=2` in beiden DAGs |
+
+Kontrolle: `docker compose exec namenode hdfs fsck /user/hadoop/opencellid` → *Average block replication: 2.0*,
+*Under-replicated blocks: 0*. Bereits vorhandene Dateien wurden einmalig mit
+`hdfs dfs -setrep -R -w 2 /user/hadoop/opencellid` umgestellt.
+
+## 10. Grenzen und mögliche Erweiterungen
+
+- Entwicklungs-Setup: alles auf einem Rechner (beide DataNodes teilen sich dieselbe Festplatte), Hive mit eingebettetem Derby-Metastore ohne
   Authentifizierung, Airflow `standalone` mit SQLite, Spark im Local Mode.
 - `raw_to_final` und `final_to_mongo` verarbeiten bei jedem Lauf bewusst den kompletten Bestand
   (~5,5 Mio. Zellen, ca. 23 s bzw. 75 s), obwohl ein Diff nur ~86.000 Zeilen hat. Vorteil: Wie eine

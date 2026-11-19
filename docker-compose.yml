@@ -81,6 +81,18 @@ services:
     depends_on:
       - namenode
 
+  # Second DataNode: with dfs.replication=2 every HDFS block has a copy on both DataNodes.
+  datanode2:
+    image: apache/hadoop:3.4.1
+    user: root
+    restart: unless-stopped
+    command: ["hdfs", "datanode"]
+    env_file: ./hadoop/hadoop.env
+    volumes:
+      - datanode2_data:/tmp/hadoop-root/dfs/data
+    depends_on:
+      - namenode
+
   hive:
     build:
       context: ./hive
@@ -98,6 +110,7 @@ services:
     depends_on:
       - namenode
       - datanode
+      - datanode2
     healthcheck:
       test: ["CMD-SHELL", "beeline -u 'jdbc:hive2://localhost:10000/;auth=noSasl' -e 'select 1' >/dev/null 2>&1"]
       interval: 15s
@@ -134,6 +147,7 @@ services:
 volumes:
   namenode_data:
   datanode_data:
+  datanode2_data:
   hive_metastore:
   mongo_data:
   airflow_state:

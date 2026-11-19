@@ -20,7 +20,9 @@ SQL = "/opt/airflow/sql"
 
 
 def spark(job, args=""):
-    return f"spark-submit --master 'local[2]' --driver-memory 1g {JOBS}/{job}.py {args}".strip()
+    # dfs.replication: HDFS replication is chosen by the writing client (Spark writes FINAL)
+    return (f"spark-submit --master 'local[2]' --driver-memory 1g --conf spark.hadoop.dfs.replication=2 "
+            f"{JOBS}/{job}.py {args}").strip()
 
 
 with DAG(
