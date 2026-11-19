@@ -211,8 +211,10 @@ Business Rules:
    - `lat` außerhalb von −90..90 oder `lon` außerhalb von −180..180 liegt,
    - die Koordinate genau 0/0 ist („Null Island“ = fehlende Position).
 4. **Deduplizierung:** Schlüssel = (radio, mcc, net, area, cell). Per Window-Funktion (`row_number`) gewinnt
-   der Datensatz mit dem **neuesten `updated`**; bei Gleichstand entscheidet der Batch-Name. Damit überschreibt
-   ein Diff den Full-Dump und ein späteres Diff ein früheres.
+   der Datensatz mit dem **neuesten `updated`**. Bei Gleichstand gewinnt die **neuere Lieferung** (Datum im
+   Batch-Namen); am selben Datum gewinnt das Diff, weil es die Änderungen dieses Tages enthält, während der
+   am selben Tag geladene Full-Dump ein früherer Stand ist. Damit überschreibt ein neueres Diff den
+   Full-Dump und ein späteres Diff ein früheres.
 5. **Reduktion:** `changeable` und `averagesignal` werden entfernt.
 6. **Optimierung:** Speicherung als **Parquet** (spaltenorientiert, komprimiert), **partitioniert nach radio**,
    innerhalb der Dateien sortiert nach (mcc, net, area, cell).

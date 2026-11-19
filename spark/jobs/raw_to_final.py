@@ -1,8 +1,9 @@
 """Step 2 - FINAL layer: merge full dump + diffs from RAW, clean, de-duplicate, reduce, optimize.
 
 Business rules
-  * key of a cell = (radio, mcc, net, area, cell); the NEWEST row (`updated`, then newest batch) wins,
-    so a diff overrides the full dump and a later diff overrides an earlier one.
+  * key of a cell = (radio, mcc, net, area, cell); the NEWEST row wins: highest `updated`, then the
+    newer delivery date, then diff before full dump on the same date. So a newer diff overrides the
+    full dump and a later diff overrides an earlier one.
   * rows without a valid key or with unusable coordinates are dropped
     (lat outside -90..90, lon outside -180..180, or exactly 0/0).
   * columns `changeable` and `averagesignal` are dropped (not needed for coverage).
@@ -49,8 +50,14 @@ def main():
         & ~((F.col("lon") == 0) & (F.col("lat") == 0))
     )
 
+    # Tie-break on equal `updated`: newer delivery date wins (batch = full-YYYY-MM-DD / diff-YYYY-MM-DD);
+    # on the same date the diff wins, because diff-D holds the changes of day D while the full dump
+    # downloaded on day D is an earlier snapshot. (Comparing the batch names as text would let
+    # "full-..." beat every "diff-..." regardless of the date.)
+    batch_date = F.regexp_extract("batch", r"(\d{4}-\d{2}-\d{2})$", 1)
+    is_diff = F.col("batch").startswith("diff-").cast("int")
     w = Window.partitionBy("radio", "mcc", "net", "area", "cell").orderBy(
-        F.col("updated").desc_nulls_last(), F.col("batch").desc())
+        F.col("updated").desc_nulls_last(), batch_date.desc(), is_diff.desc())
     final = (valid.withColumn("_rn", F.row_number().over(w)).filter("_rn = 1").drop("_rn", "batch"))
 
     (final.repartition("radio").sortWithinPartitions("mcc", "net", "area", "cell")
