@@ -121,6 +121,9 @@ services:
   ingest:
     build:
       context: ./ingest
+      additional_contexts:
+        sparkjava: ./spark/java   # Java Spark jobs, built into the image (ingest/Dockerfile, stage "jar")
+        certs: ./certs
     restart: unless-stopped
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"

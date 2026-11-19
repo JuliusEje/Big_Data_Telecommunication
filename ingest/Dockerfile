@@ -1,3 +1,14 @@
+# Stage "jar": build the Java Spark jobs (spark/java, passed in as the extra build context `sparkjava`,
+# see docker-compose.yml). Corporate root CAs from ./certs (context `certs`) are trusted for the Maven download.
+FROM maven:3.9-eclipse-temurin-17 AS jar
+COPY --from=certs . /certs/
+RUN for c in /certs/*.pem; do [ -f "$c" ] && keytool -importcert -noprompt -cacerts -storepass changeit \
+      -alias "$(basename "$c")" -file "$c" || true; done
+WORKDIR /build
+COPY --from=sparkjava pom.xml .
+COPY --from=sparkjava src ./src
+RUN --mount=type=cache,target=/root/.m2 mvn -B -ntp package
+
 FROM apache/airflow:2.10.5-python3.12
 
 # State dir for the named volume: must exist and be owned by `airflow` in the
@@ -16,6 +27,8 @@ RUN pip install --no-cache-dir pyhive thrift pyspark==3.5.3 pymongo pytest
 
 COPY --chown=airflow:root download_opencellid.py apply_ddl.py run_sql.py /opt/airflow/ingest/
 COPY --chown=airflow:root dags/ /opt/airflow/dags/
+# Java Spark jobs (used by DAG opencellid_java); `mvn package` also runs the JUnit tests
+COPY --from=jar --chown=airflow:root /build/target/opencellid-spark.jar /opt/airflow/spark_jars/
 
 # Dev-grade: `standalone` runs scheduler + webserver + SQLite in one container.
 # For production switch to a Postgres-backed multi-container Airflow.

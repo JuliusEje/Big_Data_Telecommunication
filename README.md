@@ -130,9 +130,18 @@ MongoDB-Indizes (bei jedem Lauf in `spark/jobs/final_to_mongo.py` auf der Stagin
 
 ### 4.1 DAGs
 
-| DAG | Datei | Schedule | Parameter |
-|---|---|---|---|
-| `opencellid` | [`ingest/dags/airflow_dag_opencellid.py`](ingest/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | `full_reload` (boolean, Standard `false`) |
+| DAG | Datei | Schedule | Spark-Jobs | Parameter |
+|---|---|---|---|---|
+| `opencellid` | [`ingest/dags/airflow_dag_opencellid.py`](ingest/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | PySpark ([`spark/jobs`](spark/jobs)) | `full_reload` (boolean, Standard `false`) |
+| `opencellid_java` | [`ingest/dags/airflow_dag_opencellid_java.py`](ingest/dags/airflow_dag_opencellid_java.py) | manuell (`schedule=None`) | Java ([`spark/java`](spark/java)) | `full_reload` (boolean, Standard `false`) |
+
+Beide DAGs werden von derselben Funktion `build_dag()` in
+[`ingest/dags/opencellid_pipeline.py`](ingest/dags/opencellid_pipeline.py) erzeugt. Sie haben also exakt
+dieselben Tasks und Regeln und unterscheiden sich nur im Befehl der beiden Spark-Schritte `raw_to_final`
+und `final_to_mongo` (siehe Abschnitt 11). Der Java-DAG läuft nur manuell, weil beide DAGs dieselbe
+Stage-Tabelle, denselben FINAL-Layer und dieselbe MongoDB-Collection nutzen und nie gleichzeitig laufen dürfen.
+Auslösen mit einem Datum, dessen Diff schon veröffentlicht ist, z. B.
+`airflow dags trigger opencellid_java -e 2026-11-18T12:00:00`.
 
 ```
                                 ┌─► download_full ─► raw_ingest_full ─┐   (nur ohne Baseline oder bei full_reload)
@@ -449,13 +458,16 @@ SELECT radio, COUNT(*) FROM telecom.cell_towers_final GROUP BY radio;
 ## 8. Projektstruktur (alle abzugebenden Dateien)
 
 ```
-ingest/dags/airflow_dag_opencellid.py        DAG (Initial Load automatisch + täglicher Delta Load)
+ingest/dags/opencellid_pipeline.py           gemeinsame Task-Kette beider DAGs (build_dag)
+ingest/dags/airflow_dag_opencellid.py        DAG (Initial Load automatisch + täglicher Delta Load), PySpark
+ingest/dags/airflow_dag_opencellid_java.py   gleicher DAG mit den Java-Spark-Jobs (manuell)
 ingest/download_opencellid.py                Download-Skript (OpenCellID-API)
 ingest/run_sql.py                            führt HiveQL-Dateien über PyHive aus
 ingest/apply_ddl.py                          legt Hive-Tabellen an, MSCK REPAIR
 sql/raw_ingest.sql                           HiveQL: Stage -> RAW
 spark/jobs/raw_to_final.py                   PySpark: RAW -> FINAL
 spark/jobs/final_to_mongo.py                 PySpark: FINAL -> MongoDB
+spark/java/                                  Java-Port beider Spark-Jobs (Maven, RawToFinal + FinalToMongo, JUnit)
 ddl/cell_towers_stage.sql                    DDL Stage-Tabelle
 ddl/cell_towers_raw.sql                      DDL RAW-Tabelle
 ddl/cell_towers_final.sql                    DDL FINAL-Tabelle
@@ -490,15 +502,72 @@ Kontrolle: `docker compose exec namenode hdfs fsck /user/hadoop/opencellid` → 
 |---|---|---|
 | FINAL-Layer | [`tests/test_raw_to_final.py`](tests/test_raw_to_final.py) | Typisierung, alle Bereinigungsregeln (inkl. Grenzwerte), `range`/`samples` → 0, Deduplizierung inkl. aller Tie-Breaks (neuestes `updated`, neueres Lieferdatum, Diff vor Full-Dump am selben Tag) |
 | Download | [`tests/test_download_opencellid.py`](tests/test_download_opencellid.py) | vorhandene Datei wird nicht erneut geladen, `--force` lädt und entpackt neu, nicht veröffentlichtes Diff lässt den Task fehlschlagen |
-| DAG | [`tests/test_dag.py`](tests/test_dag.py) | DAG lädt fehlerfrei, Task-Kette, Branch-Entscheidung von `check_baseline` (erster Lauf, nur Diffs, Normalfall, `full_reload`), `--force` nur bei `full_reload`, Batch-Name = Downloaddatum |
+| FINAL-Layer (Java) | [`spark/java/src/test/.../RawToFinalTest.java`](spark/java/src/test/java/de/dhbw/opencellid/RawToFinalTest.java) | dieselben Fälle wie `test_raw_to_final.py` für `RawToFinal.buildFinal` (JUnit 5, läuft bei jedem Image-Build in `mvn package`) |
+| DAGs | [`tests/test_dag.py`](tests/test_dag.py) | für **beide** DAGs: DAG-Ordner lädt fehlerfrei, PySpark- bzw. Java-Befehl mit gleichen Ressourcen, Task-Kette, Branch-Entscheidung von `check_baseline` (erster Lauf, nur Diffs, Normalfall, `full_reload`), `--force` nur bei `full_reload`, Batch-Name = Downloaddatum |
 | Abdeckungsregel | [`backend/src/lib/scoring.test.js`](backend/src/lib/scoring.test.js) | alle Faktoren und Schwellwerte der Bewertung |
 
 ```bash
-docker compose exec ingest python -m pytest /opt/airflow/tests   # 37 Tests (PySpark im Local Mode)
+docker compose exec ingest python -m pytest /opt/airflow/tests   # 46 Tests (PySpark im Local Mode)
+docker compose build ingest                                       # baut das Java-Jar, 12 JUnit-Tests
 docker compose exec backend npm test                              # 9 Tests
 ```
 
-## 11. Grenzen und mögliche Erweiterungen
+## 11. Java-Variante
+
+Die beiden Spark-Schritte gibt es zusätzlich als Java-Port ([`spark/java`](spark/java), Maven,
+`de.dhbw.opencellid.RawToFinal` und `FinalToMongo`). Die Business Rules sind identisch: `RawToFinal.buildFinal`
+entspricht `build_final` in `raw_to_final.py` und wird mit denselben Testfällen geprüft (JUnit bzw. pytest).
+Das Jar wird beim Bauen des `ingest`-Images in einer eigenen Maven-Stage erzeugt (`ingest/Dockerfile`, Stage
+`jar`). Spark selbst kommt zur Laufzeit aus der PySpark-Installation (gleiche Version 3.5.3), im Jar steckt nur
+der MongoDB-Treiber.
+
+## 12. Performance-Vergleich: PySpark vs. Java
+
+**Fragestellung:** Ist eine Spark-Pipeline in Java schneller als in Python? Um das am eigenen Workflow zu
+prüfen, gibt es den Java-Port aus Abschnitt 11. Beide DAGs werden aus derselben Task-Kette erzeugt und
+unterscheiden sich nur in den Spark-Jobs `raw_to_final` und `final_to_mongo`.
+
+### Messaufbau
+
+- **Aufbau:** Je 3 Läufe pro DAG, abwechselnd (Python, Java, Python, …), alle für dasselbe Diff 2026-11-18
+  auf demselben Datenbestand (Full-Dump 2026-11-09 + 3 Diffs).
+- **Datenmenge:** 5.814.905 RAW-Zeilen → 5.548.232 FINAL-Zeilen bzw. MongoDB-Dokumente.
+- **Ressourcen:** Beide Varianten haben die gleichen Ressourcen: `local[2]` für `raw_to_final`, `local[4]` für
+  `final_to_mongo`, 1 GB Driver-Speicher, Docker Desktop.
+- **Ergebnis-Check:** Beide Varianten liefern identische Zeilen- und Dokumentanzahlen.
+
+Gemessen am 2026-11-19, Task-Dauern laut Airflow in Sekunden (Mittelwert, in Klammern die Einzelwerte):
+
+| Task | PySpark | Java | Differenz |
+|---|---|---|---|
+| `raw_to_final` | 18,5 (18,4 / 18,5 / 18,5) | 17,4 (16,9 / 17,6 / 17,6) | −1,1 s (−6 %) |
+| `final_to_mongo` | 51,1 (50,8 / 50,3 / 52,2) | 43,9 (42,7 / 43,7 / 45,3) | −7,2 s (−14 %) |
+| übrige Tasks (Hive, Download, Branch) | ≈ 9,5 | ≈ 9,5 | gleicher Code |
+| **gesamter DAG-Lauf** | **88,8** (87,5 / 88,9 / 90,1) | **79,7** (77,2 / 80,2 / 81,8) | **−9,1 s (−10 %)** |
+
+### Auswertung
+
+- **`raw_to_final`:** Der Job nutzt ausschließlich die DataFrame-API. PySpark erzeugt daraus denselben
+  Ausführungsplan, der in der JVM läuft wie bei Java; Python steuert den Job nur. Die gut 1 s Unterschied ist
+  im Wesentlichen der Start des Python-Drivers und der Py4J-Brücke.
+- **`final_to_mongo`:** Hier entsteht der Hauptunterschied. In PySpark läuft `foreachPartition` mit eigenem
+  Python-Code: Jede Zeile wird aus der JVM in einen Python-Worker serialisiert, dort als `dict` aufgebaut und
+  von PyMongo nach BSON kodiert. In Java bleibt alles in der JVM. Allein die Schreib-Stage dauert in Java
+  etwa 24 s (Shuffle ≈ 4,7 s + Inserts ≈ 19,2 s), in Python etwa 26 s. Der Rest der Differenz entfällt auf den
+  Python-Driver und `count()`. Der größte Teil des Tasks ist in beiden Varianten gleich: MongoDB selbst
+  (Inserts, Indexaufbau ca. 12–15 s).
+- **Fazit:** Java ist schneller, aber nur dort deutlich, wo eigener Code Zeile für Zeile läuft. Solange
+  ein Job nur die DataFrame-API nutzt, rechnen beide Varianten in der JVM und sind praktisch gleich schnell.
+- **Entscheidung:** Der tägliche DAG `opencellid` bleibt bei PySpark. Java ist pro Lauf rund 9 s (10 %)
+  schneller, das spielt bei einem täglichen Lauf von 1,5 min aber keine Rolle. Dafür ist der Python-Code
+  kürzer, braucht keinen Build-Schritt (Maven, Jar im Image) und lässt sich ohne Kompilieren testen und
+  ändern. Lohnen würde sich Java erst, wenn zeilenweiser Code (UDFs, `foreachPartition`) einen großen Teil
+  der Laufzeit ausmacht, etwa bei deutlich größeren Datenmengen.
+- **Grenzen der Messung:** Es sind nur 3 Läufe je Variante auf einem Rechner (Docker Desktop, Spark im
+  Local Mode). Die Streuung liegt bei etwa ±2 s und damit deutlich unter der gemessenen Differenz. Auf einem
+  echten Cluster können die absoluten Werte anders ausfallen.
+
+## 13. Grenzen und mögliche Erweiterungen
 
 - Entwicklungs-Setup: alles auf einem Rechner (beide DataNodes teilen sich dieselbe Festplatte), Hive mit eingebettetem Derby-Metastore ohne
   Authentifizierung, Airflow `standalone` mit SQLite, Spark im Local Mode.
