@@ -249,6 +249,12 @@ Business Rules (Enhance + Export):
   - `createdAt` / `updatedAt` = echte Datumswerte (UTC) zusätzlich zu den Unix-Zeitstempeln,
   - deterministische `_id` = `radio-mcc-net-area-cell`.
 - **Upsert** (`ReplaceOne(..., upsert=True)`) in Batches à 1000 Dokumenten pro Spark-Partition → idempotent, keine Duplikate bei Wiederholung.
+- **Mark-and-Sweep:** Jedes geschriebene Dokument erhält die ID des aktuellen Laufs (`etlRun`). Nach dem
+  erfolgreichen Schreiben werden alle Dokumente mit einer anderen `etlRun` gelöscht, also Zellen, die nicht
+  mehr im FINAL-Layer stehen (z. B. durch eine neue Bereinigungsregel). Damit spiegelt MongoDB immer exakt
+  den FINAL-Layer wider und ist genauso selbstkorrigierend. Sicherung: gelöscht wird nur, wenn die Anzahl
+  der geschriebenen Dokumente der Zeilenanzahl in FINAL entspricht (sonst würde z. B. ein leerer FINAL-Layer
+  die Datenbank leeren).
 - Vor dem Schreiben wird der `$jsonSchema`-Validator aus `ddl/mongo/cell_towers.schema.json` gesetzt
   (`validationLevel=strict`, `validationAction=error`) → fehlerhafte Dokumente lassen den Task fehlschlagen statt falsche Daten zu speichern.
   Die Bereinigungsregeln in `raw_to_final` entsprechen genau diesem Schema: Spark bereinigt die Daten,
@@ -376,9 +382,13 @@ docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 
 - Entwicklungs-Setup: Single-Node-HDFS (Replikation 1), Hive mit eingebettetem Derby-Metastore ohne
   Authentifizierung, Airflow `standalone` mit SQLite, Spark im Local Mode.
-- `raw_to_final` und `final_to_mongo` verarbeiten bei jedem Lauf den kompletten Bestand (~5,5 Mio. Zellen).
-  Inkrementell wäre möglich (nur Zellen mit neuem `updated` upserten).
-- Bei OpenCellID gelöschte Zellen werden nicht entfernt (Diffs enthalten nur Neuzugänge/Änderungen).
+- `raw_to_final` und `final_to_mongo` verarbeiten bei jedem Lauf bewusst den kompletten Bestand
+  (~5,5 Mio. Zellen, ca. 23 s bzw. 75 s), obwohl ein Diff nur ~86.000 Zeilen hat. Vorteil: Wie eine
+  „Batch View“ wird alles aus dem unveränderlichen RAW-Layer neu berechnet, sodass Korrekturen an den
+  Regeln automatisch auch auf alte Daten wirken. Ein rein inkrementeller Load wäre schneller, würde aber
+  nicht mehr gültige Zellen in MongoDB zurücklassen.
+- Bei OpenCellID gelöschte Zellen werden nicht entfernt, weil die Diffs nur Neuzugänge/Änderungen enthalten
+  und solche Zellen daher auch im FINAL-Layer bleiben.
 - `catchup=True` + `max_active_runs=1`: War die Umgebung mehrere Tage aus, legt der Scheduler beim
   Neustart für jeden verpassten Tag einen eigenen Lauf an und arbeitet sie nacheinander ab (nie parallel,
   da alle Läufe dieselbe Stage-Tabelle und denselben FINAL-Layer nutzen). Catchup füllt nur Lücken *nach*

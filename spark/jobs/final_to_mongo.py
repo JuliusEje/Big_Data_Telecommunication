@@ -4,9 +4,15 @@ Enhancements for later querying
   * GeoJSON `location` point (2dsphere index) for the coverage query,
   * real date fields `createdAt` / `updatedAt` (UTC) next to the epoch numbers,
   * deterministic `_id` = radio-mcc-net-area-cell, written with upserts -> idempotent.
+Mark-and-sweep: every document written in this run gets `etlRun` = run id; afterwards all documents
+with another `etlRun` (cells that are no longer in FINAL, e.g. dropped by a new cleaning rule) are
+deleted. So MongoDB always mirrors FINAL exactly - the end-user DB is self-correcting like FINAL.
+The sweep only runs if the number of documents written equals the FINAL row count.
 The collection has a strict $jsonSchema validator (ddl/mongo/cell_towers.schema.json); a document that
 violates it makes the job fail instead of storing bad data.
 """
+import datetime as dt
+import functools
 import json
 import os
 
@@ -38,7 +44,7 @@ def ensure_collection():
     client.close()
 
 
-def write_partition(rows):
+def write_partition(run_id, rows):
     from pymongo import MongoClient, ReplaceOne  # imported on the worker
 
     client = MongoClient(MONGO_URI)
@@ -53,6 +59,7 @@ def write_partition(rows):
             "created": r.created, "updated": r.updated,
             "createdAt": r.createdAt, "updatedAt": r.updatedAt,
             "location": {"type": "Point", "coordinates": [r.lon, r.lat]},
+            "etlRun": run_id,
         }, upsert=True))
         if len(ops) >= BATCH:
             coll.bulk_write(ops, ordered=False)
@@ -69,15 +76,26 @@ def main():
     df = (spark.read.parquet(FINAL)
           .withColumn("createdAt", F.to_timestamp(F.from_unixtime("created")))
           .withColumn("updatedAt", F.to_timestamp(F.from_unixtime("updated"))))
-    df.foreachPartition(write_partition)
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    final_rows = df.count()
+    df.foreachPartition(functools.partial(write_partition, run_id))  # raises -> task fails, no sweep
 
-    # Indexes (same as ddl/mongo/cell_towers.js); create_index is idempotent.
     from pymongo import GEOSPHERE, MongoClient
     client = MongoClient(MONGO_URI)
     coll = client[MONGO_DB][COLLECTION]
+
+    # Sweep: only if every FINAL row really arrived, otherwise (e.g. empty FINAL) we would wipe the DB.
+    written = coll.count_documents({"etlRun": run_id})
+    if final_rows == 0 or written != final_rows:
+        raise SystemExit(f"sweep skipped: FINAL has {final_rows} rows but {written} documents carry "
+                         f"etlRun={run_id}; MongoDB left unchanged apart from the upserts")
+    deleted = coll.delete_many({"etlRun": {"$ne": run_id}}).deleted_count
+
+    # Indexes (create_index is idempotent).
     coll.create_index([("location", GEOSPHERE)])
     coll.create_index([("mcc", 1), ("net", 1)])
-    print(f"final_to_mongo finished: {coll.estimated_document_count()} documents in {MONGO_DB}.{COLLECTION}")
+    print(f"final_to_mongo finished: run={run_id} upserted={written} deleted_stale={deleted} "
+          f"total={coll.estimated_document_count()} documents in {MONGO_DB}.{COLLECTION}")
     client.close()
     spark.stop()
 
