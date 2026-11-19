@@ -1,129 +1,377 @@
-# Big Data Telecommunication - OpenCellID coverage estimator
+# Dokumentation – OpenCellID: Abschätzung der GSM/UMTS/LTE-Abdeckung
 
-Estimates GSM / UMTS / LTE coverage for a place (latitude, longitude) from the public
-[OpenCellID](https://www.opencellid.org) cell-tower database.
+Big Data – Practical Exam, Wintersemester 2026/2027, DHBW
+Thema: *Use OpenCellID Data To Estimate GSM/UMTS/LTE Coverage*
+
+---
+
+## 1. Ziel und Überblick
+
+Für einen beliebigen Ort (Breitengrad, Längengrad) wird abgeschätzt, wie gut die Mobilfunkabdeckung
+für **GSM**, **UMTS** und **LTE** ist. Datengrundlage ist die öffentliche Zelldatenbank von
+[OpenCellID](https://www.opencellid.org).
+
+Der gesamte Datenfluss ist in **Apache Airflow** implementiert und läuft automatisch (täglicher DAG).
+Alle Komponenten laufen in Docker Compose.
 
 ```
-OpenCellID API --(1)--> HDFS raw --(2)--> HDFS final --(3)--> MongoDB --(4)--> Express API --> React UI
- full dump + diffs      CSV by radio       merged, clean       enhanced         /api/coverage    form
-                                           Parquet by radio    end-user DB
-                        Hive external tables (ddl/*.sql) sit on top of raw and final
-Orchestrated by Apache Airflow (2 DAGs).  Everything runs in Docker Compose.
+                     (1) download            (2) raw_ingest          (3) raw_to_final          (4) final_to_mongo
+ OpenCellID API  ───────────────►  /data  ─────────────────►  HDFS RAW  ─────────────────►  HDFS FINAL  ─────────────────►  MongoDB  ──►  Express-API  ──►  React-Frontend
+ Full-Dump + Diffs   Python-Skript  (CSV)   HiveQL (PyHive)   CSV, partitioniert   PySpark    Parquet, partitioniert  PySpark   telecom.       /api/coverage    Formular Lat/Lon
+                                                              nach radio + batch              nach radio                        cell_towers
+                                                     └──────── Hive External Tables (ddl/*.sql) liegen über RAW und FINAL ────────┘
 ```
 
-## 1. Data source
+| Komponente | Technologie | Container |
+|---|---|---|
+| Orchestrierung | Apache Airflow 2.10 (`standalone`) | `ingest` |
+| Verteiltes Dateisystem | HDFS (Hadoop 3.4.1, NameNode + DataNode) | `namenode`, `datanode` |
+| SQL auf HDFS | Apache Hive 4.0 (HiveServer2, Tez Local Mode) | `hive` |
+| Transformation | PySpark 3.5 (Local Mode im Airflow-Container) | `ingest` |
+| Endnutzer-Datenbank | MongoDB 7.0 | `mongo` |
+| Backend | Node.js 22 + Express + Mongoose | `backend` |
+| Frontend | React 19 + Vite + Tailwind CSS | `frontend` |
+
+---
+
+## 2. Datenquelle
+
+### 2.1 API
 
 | | |
 |---|---|
-| Provider | OpenCellID, `https://opencellid.org/ocid/downloads?token=<API_KEY>&type=<full\|diff>&file=<name>` |
-| Full dump | `cell_towers.csv.gz` (~120 MB gz, ~430 MB CSV, ~5.5 M rows) |
-| Daily diff | `OCID-diff-cell-export-YYYY-MM-DD-T000000.csv.gz` (changed/new cells of that day) |
-| Approach | one **full load** once (baseline), then one **diff per day**; both are kept in the raw layer |
-| Limits | the API limits downloads per key per day, so the downloader skips files that already exist |
+| Anbieter | OpenCellID (Unwired Labs), crowd-sourced Zelldatenbank |
+| Endpunkt | `https://opencellid.org/ocid/downloads?token=<API_KEY>&type=<full\|diff>&file=<dateiname>` |
+| Full-Dump | `cell_towers.csv.gz` – alle Zellen weltweit (~120 MB gz, ~430 MB CSV, ~5,5 Mio. Zeilen) |
+| Tägliches Diff | `OCID-diff-cell-export-YYYY-MM-DD-T000000.csv.gz` – neue/geänderte Zellen eines Tages (~2 MB gz) |
+| Authentifizierung | API-Key, in Airflow als Variable `OPENCELLID_API_KEY` (aus `.env`, nie im Code) |
+| Limits | Downloads pro Key und Tag begrenzt (HTTP 429) → Downloader lädt bereits vorhandene Dateien nicht erneut |
 
-CSV structure (same for full dump and diffs):
+### 2.2 Datenstruktur
 
-`radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal`
+Full-Dump und Diffs haben dieselbe CSV-Struktur (mit Kopfzeile):
 
-| column | meaning |
+```
+radio,mcc,net,area,cell,unit,lon,lat,range,samples,changeable,created,updated,averageSignal
+UMTS,262,2,801,86355,0,13.285512,52.522202,1000,7,1,1282569574,1300155341,0
+```
+
+| Spalte | Bedeutung |
 |---|---|
-| radio | GSM, UMTS, LTE, (CDMA, NR) |
-| mcc / net | country code / network (operator) code |
-| area, cell | location area code, cell id. Together with radio/mcc/net they identify a tower |
-| unit | PSC / PCI |
-| lon, lat | tower position (WGS84) |
-| range | approximate coverage radius in metres |
-| samples | number of measurements behind the position |
-| changeable | 1 = position estimated from samples, 0 = fixed position |
-| created, updated | Unix timestamps |
-| averageSignal | average signal strength (mostly 0) |
+| `radio` | Funktechnologie: GSM, UMTS, LTE, NR (5G), CDMA |
+| `mcc` | Mobile Country Code (z. B. 262 = Deutschland) |
+| `net` | Mobile Network Code (Netzbetreiber, z. B. 2 = Vodafone) |
+| `area` | Location Area Code (LAC) bzw. Tracking Area Code (TAC) |
+| `cell` | Cell ID |
+| `unit` | PSC (UMTS) bzw. PCI (LTE) |
+| `lon`, `lat` | geschätzte Position der Zelle (WGS84) |
+| `range` | geschätzter Abdeckungsradius in Metern |
+| `samples` | Anzahl der Messungen, aus denen die Position berechnet wurde |
+| `changeable` | 1 = Position aus Messungen berechnet, 0 = feste Position |
+| `created`, `updated` | Unix-Zeitstempel (Sekunden) der Erstellung bzw. letzten Änderung |
+| `averageSignal` | durchschnittliche Signalstärke (meist 0, also nicht verwendbar) |
 
-## 2. Data model (layers)
+Eine Zelle ist eindeutig durch **(radio, mcc, net, area, cell)** identifiziert.
 
-| Layer | Location | Format | Content |
+### 2.3 Vorgehen bei der Datenbeschaffung
+
+1. **Initial Load (einmalig):** Der DAG `opencellid_full_load` lädt den Full-Dump als Baseline.
+2. **Delta Load (täglich):** Der DAG `opencellid_daily_diff` lädt jeden Tag das Diff des Vortags
+   (`{{ ds }}`) und mergt es in den Datenbestand.
+3. Alle gelieferten Dateien bleiben im RAW-Layer erhalten (eigene Partition `batch=` pro Lieferung),
+   d. h. der FINAL-Layer kann jederzeit vollständig aus RAW neu berechnet werden.
+
+---
+
+## 3. Datenmodell (Layer)
+
+| Layer | Ort | Format | Inhalt |
 |---|---|---|---|
-| **Raw** | `hdfs:///user/hadoop/opencellid/raw/radio=<R>/batch=<full-DATE\|diff-DATE>/` | CSV, all strings | exactly what OpenCellID delivered; one folder per radio and load batch (history is kept) |
-| **Final** | `hdfs:///user/hadoop/opencellid/final/radio=<R>/` | Parquet, typed | full dump + all diffs merged; one row per cell; cleaned; reduced columns |
-| **End-user DB** | MongoDB `telecom.cell_towers` | documents | final data + GeoJSON point + dates, `2dsphere` index |
-| **Frontend** | React + Tailwind | | form (lat/lon) -> `GET /api/coverage` -> GSM / UMTS / LTE quality |
+| **Landing** | `./data` (Host) = `/data` (Container) | CSV / CSV.gz | heruntergeladene Originaldateien |
+| **Stage** | `hdfs:///user/hadoop/opencellid/stage/` | CSV | temporär: genau eine Datei, die gerade geladen wird; wird danach geleert |
+| **RAW** | `hdfs:///user/hadoop/opencellid/raw/radio=<R>/batch=<full-DATUM\|diff-DATUM>/` | CSV, alle Spalten STRING | Daten exakt wie geliefert, **partitioniert nach radio** (Vorgabe) und Lieferung |
+| **FINAL** | `hdfs:///user/hadoop/opencellid/final/radio=<R>/` | Parquet, typisiert | Full-Dump + alle Diffs gemergt, bereinigt, dedupliziert, reduziert; eine Zeile pro Zelle |
+| **Endnutzer-DB** | MongoDB `telecom.cell_towers` | BSON-Dokumente | FINAL-Daten + GeoJSON-Punkt + Datumsfelder, `2dsphere`-Index |
+| **Frontend** | `http://localhost:5173` | React | Eingabe Lat/Lon → Ergebnis GSM / UMTS / LTE |
 
-Hive tables over HDFS (DDL: **one file per table, file name = table name**):
+### 3.1 DDLs (eine Datei pro Tabelle, Dateiname = Tabellenname)
 
-| Table | DDL |
-|---|---|
-| `telecom.cell_towers_raw` (partitioned by radio, batch) | [`ddl/cell_towers_raw.sql`](ddl/cell_towers_raw.sql) |
-| `telecom.cell_towers_final` (partitioned by radio) | [`ddl/cell_towers_final.sql`](ddl/cell_towers_final.sql) |
-| MongoDB collection `cell_towers` (indexes) | [`ddl/mongo/cell_towers.js`](ddl/mongo/cell_towers.js) |
-
-## 3. Airflow DAGs and tasks
-
-Both DAGs have the same pipeline; they only differ in the first step.
-
-| DAG | Schedule | Purpose |
+| Tabelle | Datei | Typ |
 |---|---|---|
-| `opencellid_full_load` | manual | initial load / fresh baseline from `cell_towers.csv.gz` |
-| `opencellid_daily_diff` | daily 06:00 UTC (enable the toggle in the UI) | add the day's diff |
+| `telecom.cell_towers_stage` | [`ddl/cell_towers_stage.sql`](ddl/cell_towers_stage.sql) | Hive External Table, TEXTFILE, `skip.header.line.count=1` |
+| `telecom.cell_towers_raw` | [`ddl/cell_towers_raw.sql`](ddl/cell_towers_raw.sql) | Hive External Table, TEXTFILE, `PARTITIONED BY (radio, batch)` |
+| `telecom.cell_towers_final` | [`ddl/cell_towers_final.sql`](ddl/cell_towers_final.sql) | Hive External Table, PARQUET, `PARTITIONED BY (radio)` |
+| MongoDB `cell_towers` | [`ddl/mongo/cell_towers.schema.json`](ddl/mongo/cell_towers.schema.json) | `$jsonSchema`-Validator (strict) |
 
-| Task | Tool | Purpose and business rules |
+MongoDB-Indizes (angelegt in `spark/jobs/final_to_mongo.py`):
+`{ location: "2dsphere" }` für die Umkreissuche und `{ mcc: 1, net: 1 }` für Betreiberfilter.
+
+### 3.2 Schema FINAL vs. RAW (Reduktion)
+
+| RAW (STRING) | FINAL | Begründung |
 |---|---|---|
-| `download_full` / `download_diff` | `ingest/download_opencellid.py` | Download from the OpenCellID API and unpack. Skips files that already exist (idempotent, saves API quota). Fails (-> Airflow retry, 2x every 10 min) if the diff is not published yet. The API key comes from the Airflow Variable `OPENCELLID_API_KEY`. |
-| `raw_ingest` | PySpark `spark/jobs/raw_ingest.py` | Write the CSV unchanged to the **raw** layer, partitioned by `radio` and `batch`. Only rows without a usable radio are dropped. Re-running a batch overwrites only that batch. |
-| `raw_to_final` | PySpark `spark/jobs/raw_to_final.py` | **Merge** full dump + all diffs, **clean**, **de-duplicate**, **reduce**, **optimize** (see rules below) and write Parquet to the **final** layer. |
-| `hive_tables` | PyHive `ingest/apply_ddl.py` + `ddl/*.sql` | Create/refresh the Hive tables, `MSCK REPAIR TABLE` to register new partitions, print row counts per radio. |
-| `final_to_mongo` | PySpark `spark/jobs/final_to_mongo.py` | **Enhance** (GeoJSON `location`, `createdAt`/`updatedAt` dates, deterministic `_id`) and **upsert** into MongoDB. Idempotent. |
+| radio | radio (Partition) | |
+| mcc, net, area | INT | |
+| cell | BIGINT | LTE-Cell-IDs > 2³¹ |
+| unit | INT | |
+| lon, lat | DOUBLE | |
+| range, samples | INT (fehlend → 0) | |
+| created, updated | BIGINT | |
+| changeable | **entfernt** | für Abdeckung nicht relevant |
+| averagesignal | **entfernt** | fast immer 0 |
 
-Rules applied in `raw_to_final`:
+---
 
-1. Cell key = `(radio, mcc, net, area, cell)`. The **newest** record wins (highest `updated`, then newest batch), so a diff overrides the full dump.
-2. Drop rows with a missing key or unusable coordinates (lat outside -90..90, lon outside -180..180, or exactly 0/0).
-3. Cast to proper types; missing `range`/`samples` become 0.
-4. Drop `changeable` and `averagesignal` (not needed for coverage).
-5. Parquet, partitioned by radio, sorted by key inside the files.
+## 4. ETL-Workflow in Airflow
 
-## 4. Coverage rule (backend)
+### 4.1 DAGs
 
-`GET /api/coverage?lat=<lat>&lon=<lon>`: for each of GSM / UMTS / LTE count the towers whose
-coverage radius (`range`, metres) contains the point (MongoDB `$geoNear`, search radius 35 km).
+| DAG | Datei | Schedule | Zweck |
+|---|---|---|---|
+| `opencellid_full_load` | [`ingest/dags/airflow_dag_opencellid_full.py`](ingest/dags/airflow_dag_opencellid_full.py) | manuell (`schedule=None`) | Initial Load / neue Baseline aus `cell_towers.csv.gz` |
+| `opencellid_daily_diff` | [`ingest/dags/airflow_dag_opencellid.py`](ingest/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | Diff des Vortags laden und einmergen |
 
-| towers covering the point | label |
+Beide DAGs haben dieselbe Task-Kette, sie unterscheiden sich nur in der Eingabedatei und im Batch-Namen:
+
+```
+download_full / download_diff ─► hive_ddl ─► raw_ingest ─► raw_to_final ─► hive_final_partitions ─► final_to_mongo
+```
+
+Fehlerbehandlung im täglichen DAG: 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet
+veröffentlicht), `execution_timeout` 1 h pro Task, `dagrun_timeout` 3 h.
+
+### 4.2 Tasks, Zweck und Business Rules
+
+#### Task 1 – `download_full` / `download_diff`
+
+| | |
 |---|---|
-| >= 4 | very good |
-| 2 - 3 | good |
-| 1 | poor |
-| 0 | none |
+| Operator | `BashOperator` |
+| Skript | [`ingest/download_opencellid.py`](ingest/download_opencellid.py) (`--mode full` bzw. `--mode diff --date {{ ds }}`) |
+| Eingabe | OpenCellID-API |
+| Ausgabe | `/data/cell_towers.csv(.gz)` bzw. `/data/diff/OCID-diff-cell-export-<ds>-T000000.csv(.gz)` |
 
-Thresholds live in `quality()` in `backend/src/routes/coverage.js`.
+Business Rules:
+- **Idempotent:** existiert die Datei schon, wird nicht erneut heruntergeladen (schont das API-Tageslimit).
+- Download erst in eine `.part`-Datei, danach atomares Umbenennen → keine halben Dateien bei Abbruch.
+- Die Antwort muss mit der gzip-Signatur (`1f 8b`) beginnen, sonst ist es eine Fehlermeldung der API → Task schlägt fehl.
+- HTTP 404 / leere Antwort → Diff noch nicht veröffentlicht → Task schlägt fehl → Airflow-Retry.
+- HTTP 401/403 (Key ungültig / Kontingent erschöpft) und 429 (Rate Limit) werden mit klarer Meldung abgebrochen.
+- Entpacken per Streaming (`.csv.gz` → `.csv`), damit auch große Dateien wenig RAM brauchen.
+- API-Key kommt ausschließlich aus der Airflow-Variable `OPENCELLID_API_KEY`.
 
-## 5. Run it
+#### Task 2 – `hive_ddl`
+
+| | |
+|---|---|
+| Operator | `BashOperator` |
+| Skript | [`ingest/apply_ddl.py`](ingest/apply_ddl.py) (PyHive → HiveServer2) |
+
+Business Rules:
+- Legt die Datenbank `telecom` und alle Tabellen aus `ddl/*.sql` an (`CREATE ... IF NOT EXISTS` → idempotent).
+- Für partitionierte Tabellen wird `MSCK REPAIR TABLE` ausgeführt, damit neue HDFS-Ordner als Partitionen registriert werden.
+- Gibt zur Kontrolle die Zeilenanzahl pro Radio aus `cell_towers_final` aus.
+
+#### Task 3 – `raw_ingest`
+
+| | |
+|---|---|
+| Operator | `BashOperator` |
+| Skript | [`ingest/run_sql.py`](ingest/run_sql.py) führt [`sql/raw_ingest.sql`](sql/raw_ingest.sql) aus (HiveQL über PyHive) |
+| Parameter | `input` = Pfad der CSV, `batch` = `full-<ds>` bzw. `diff-<ds>` |
+| Ausgabe | `telecom.cell_towers_raw`, Partition `radio=<R>/batch=<batch>` |
+
+Ablauf:
+1. `LOAD DATA LOCAL INPATH ... OVERWRITE INTO TABLE cell_towers_stage` – kopiert die CSV ins HDFS (Stage).
+2. `INSERT OVERWRITE TABLE cell_towers_raw PARTITION (radio, batch) SELECT ...` – dynamische Partitionierung nach Radio.
+3. `TRUNCATE TABLE cell_towers_stage` – Stage wieder leeren.
+
+Business Rules:
+- Daten bleiben **unverändert** (alle Spalten STRING). Einzige Änderung: `radio` wird in Großbuchstaben geschrieben.
+- Zeilen ohne gültiges `radio` (Regex `^[A-Za-z0-9_]{1,10}$`) werden verworfen, da sie keiner Partition zugeordnet werden können.
+- Kopfzeile wird über `skip.header.line.count=1` übersprungen.
+- **Idempotent:** ein erneuter Lauf desselben Batches überschreibt nur dessen Partitionen, andere Batches bleiben erhalten (Historie).
+- `run_sql.py` lässt als Parameterwerte nur `[A-Za-z0-9_./:=-]` zu → keine SQL-Injection über Parameter.
+
+#### Task 4 – `raw_to_final`
+
+| | |
+|---|---|
+| Operator | `BashOperator` → `spark-submit --master local[2]` |
+| Skript | [`spark/jobs/raw_to_final.py`](spark/jobs/raw_to_final.py) (PySpark) |
+| Eingabe | gesamter RAW-Layer (Full-Dump + alle Diffs) |
+| Ausgabe | `hdfs:///user/hadoop/opencellid/final/radio=<R>/*.parquet` |
+
+Business Rules:
+1. **Merge:** Full-Dump und alle Diffs werden gemeinsam gelesen; `radio` und `batch` kommen aus den Ordnernamen.
+2. **Typisierung:** Cast nach INT / BIGINT / DOUBLE; fehlende oder ungültige `range`/`samples` werden zu 0.
+3. **Bereinigung:** Zeilen werden verworfen, wenn
+   - ein Schlüsselfeld (`mcc`, `net`, `area`, `cell`) fehlt oder nicht numerisch ist,
+   - `lat` außerhalb von −90..90 oder `lon` außerhalb von −180..180 liegt,
+   - die Koordinate genau 0/0 ist („Null Island“ = fehlende Position).
+4. **Deduplizierung:** Schlüssel = (radio, mcc, net, area, cell). Per Window-Funktion (`row_number`) gewinnt
+   der Datensatz mit dem **neuesten `updated`**; bei Gleichstand entscheidet der Batch-Name. Damit überschreibt
+   ein Diff den Full-Dump und ein späteres Diff ein früheres.
+5. **Reduktion:** `changeable` und `averagesignal` werden entfernt.
+6. **Optimierung:** Speicherung als **Parquet** (spaltenorientiert, komprimiert), **partitioniert nach radio**,
+   innerhalb der Dateien sortiert nach (mcc, net, area, cell).
+7. Der FINAL-Layer wird bei jedem Lauf vollständig neu geschrieben (`mode("overwrite")`) → idempotent.
+8. Log-Ausgabe: Anzahl RAW-Zeilen, FINAL-Zeilen und entfernte Zeilen (Duplikate + ungültige).
+
+#### Task 5 – `hive_final_partitions`
+
+| | |
+|---|---|
+| Skript | [`ingest/apply_ddl.py`](ingest/apply_ddl.py) (wie Task 2) |
+
+Zweck: Nach dem Neuschreiben des FINAL-Layers werden die Partitionen per `MSCK REPAIR TABLE` in Hive
+registriert, sodass `telecom.cell_towers_final` sofort abfragbar ist. Die ausgegebene Zeilenanzahl pro
+Radio dient als Plausibilitätskontrolle.
+
+#### Task 6 – `final_to_mongo`
+
+| | |
+|---|---|
+| Operator | `BashOperator` → `spark-submit --master local[2]` |
+| Skript | [`spark/jobs/final_to_mongo.py`](spark/jobs/final_to_mongo.py) (PySpark + PyMongo) |
+| Eingabe | FINAL-Layer (Parquet) |
+| Ausgabe | MongoDB `telecom.cell_towers` |
+
+Business Rules (Enhance + Export):
+- **Anreicherung für spätere Abfragen:**
+  - `location` = GeoJSON-Punkt `{type: "Point", coordinates: [lon, lat]}` → ermöglicht die Umkreissuche über den `2dsphere`-Index,
+  - `createdAt` / `updatedAt` = echte Datumswerte (UTC) zusätzlich zu den Unix-Zeitstempeln,
+  - deterministische `_id` = `radio-mcc-net-area-cell`.
+- **Upsert** (`ReplaceOne(..., upsert=True)`) in Batches à 1000 Dokumenten pro Spark-Partition → idempotent, keine Duplikate bei Wiederholung.
+- Vor dem Schreiben wird der `$jsonSchema`-Validator aus `ddl/mongo/cell_towers.schema.json` gesetzt
+  (`validationLevel=strict`, `validationAction=error`) → fehlerhafte Dokumente lassen den Task fehlschlagen statt falsche Daten zu speichern.
+- Indizes `2dsphere` auf `location` und `{mcc, net}` werden (idempotent) angelegt.
+
+---
+
+## 5. Backend (Express-API)
+
+Code: [`backend/src`](backend/src)
+
+| Endpunkt | Zweck |
+|---|---|
+| `GET /api/health` | Health-Check inkl. MongoDB-Ping |
+| `GET /api/coverage?lat=&lon=[&mcc=&net=]` | Abdeckungsabschätzung für einen Punkt (optional pro Betreiber) |
+| `GET /api/cells?mcc=&net=&page=&limit=` | Zellen blättern |
+| `GET /api/cells/bbox?minLon=&minLat=&maxLon=&maxLat=` | Zellen in einem Rechteck |
+| `GET /api/cells/stats` | Anzahl Zellen pro Land (MCC) |
+
+### 5.1 Abdeckungsregel (`/api/coverage`)
+
+1. Eingabe prüfen: `lat` ∈ [−90, 90], `lon` ∈ [−180, 180], sonst HTTP 400. `mcc`/`net` nur als Ganzzahl
+   (Schutz gegen NoSQL-Injection).
+2. MongoDB-Aggregation mit `$geoNear` (Suchradius 100 km, `2dsphere`-Index): liefert alle GSM/UMTS/LTE-Zellen
+   in der Nähe inkl. Entfernung zum Punkt.
+3. **Abdeckung pro Technologie** (Anforderung aus der Aufgabenstellung): Eine Zelle deckt den Punkt ab,
+   wenn `Entfernung ≤ max(range, 100 m)`. Pro Radio wird gezählt:
+
+   | abdeckende Zellen | Ergebnis |
+   |---|---|
+   | ≥ 4 | very good (sehr gut) |
+   | 2 – 3 | good (gut) |
+   | 1 | poor (schlecht) |
+   | 0 | none (keine) |
+
+   Schwellwerte: Funktion `quality()` in `backend/src/routes/coverage.js`.
+
+4. **Zusätzlicher Gesamt-Score 0–100** (`backend/src/lib/scoring.js`): Für jede Kandidatenzelle wird ein Score berechnet aus
+   - *Nähe:* `exp(−2,2 · r²)` mit `r = Entfernung / max(range, 100 m)`, 0 ab `r > 1,5`,
+   - *Technologie-Gewicht:* LTE 0,85 · UMTS 0,45 · GSM 0,2,
+   - *Konfidenz:* `log10(samples+1) / log10(50)`, max. 1 (wenige Messungen = unsicher),
+   - *Aktualität:* 1,0 bis 1 Jahr alt, danach linear bis 0,5 nach 4 Jahren.
+
+   Die beste Zelle ist die „Best Serving Cell“. Für mehrere überlappende LTE/NR-Zellen gibt es bis zu +10 %
+   Bonus. Stufen: ≥ 70 Excellent, ≥ 45 Good, ≥ 20 Fair, ≥ 1 Poor, sonst No Coverage. Zusätzlich werden
+   Hinweise (Caveats) ausgegeben, z. B. bei wenigen Messungen oder veralteten Daten.
+   Unit-Tests: `node --test src/lib/scoring.test.js` (12 Tests).
+
+Beispielantwort (gekürzt):
+
+```json
+{
+  "lat": 52.2544, "lon": 13.4369,
+  "overall_score": 83, "quality_tier": "Excellent",
+  "best_serving_cell": { "cellid": "262-2-49205-52209172", "radio": "LTE", "distance_m": 2794 },
+  "result": {
+    "GSM":  { "towers": 49, "quality": "very good" },
+    "UMTS": { "towers": 2,  "quality": "good" },
+    "LTE":  { "towers": 81, "quality": "very good" }
+  }
+}
+```
+
+## 6. Frontend
+
+Code: [`frontend/src/App.jsx`](frontend/src/App.jsx) (React + Tailwind, Vite-Dev-Server mit Proxy `/api` → Backend).
+
+- Eingabefelder **Latitude** und **Longitude** und Button **Check Cell Coverage!** (wie im Mockup der Aufgabe).
+- Ruft `GET /api/coverage` auf, liest also aus der Endnutzer-Datenbank.
+- Zeigt GSM / UMTS / LTE farbig an (grün = very good, gelb = good, rot = poor), dazu Gesamt-Score,
+  Best Serving Cell, Hinweise und die Antwortzeit.
+
+---
+
+## 7. Starten und Vorführen
 
 ```bash
-cp .env.example .env            # set OPENCELLID_API_KEY, MONGO_ROOT_PASSWORD
+cp .env.example .env            # OPENCELLID_API_KEY und MONGO_ROOT_PASSWORD setzen
 docker compose up --build
 ```
 
-| URL | |
+| URL | Dienst |
 |---|---|
-| http://localhost:5173 | frontend |
-| http://localhost:8080 | Airflow (user `admin`, password: `docker compose exec ingest cat /airflow_state/standalone_admin_password.txt`) |
-| http://localhost:9870 | HDFS web UI (browse `/user/hadoop/opencellid`) |
-| http://localhost:3000/api/health | backend |
+| http://localhost:8080 | Airflow (User `admin`, Passwort: `docker compose exec ingest cat /airflow_state/standalone_admin_password.txt`) |
+| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen) |
+| http://localhost:10002 | HiveServer2-Web-UI |
+| http://localhost:3000/api/health | Backend |
+| http://localhost:5173 | Frontend |
 
-1. In Airflow trigger `opencellid_full_load` once, then enable `opencellid_daily_diff`.
-2. Open the frontend and press **Check Cell Coverage!**.
+Ablauf der Präsentation:
+1. In Airflow `opencellid_full_load` einmal auslösen (bzw. `opencellid_daily_diff` für die Demo).
+2. Während der Ausführung: Datenquelle, Layer und Tasks anhand dieser Dokumentation erklären;
+   in der HDFS-UI die Partitionen `raw/radio=*/batch=*` und `final/radio=*` zeigen.
+3. Danach im Frontend eine Koordinate eingeben und **Check Cell Coverage!** drücken.
 
-Project layout:
+Kontrollabfragen in Hive (beeline):
+
+```sql
+SELECT radio, batch, COUNT(*) FROM telecom.cell_towers_raw GROUP BY radio, batch;
+SELECT radio, COUNT(*) FROM telecom.cell_towers_final GROUP BY radio;
+```
+
+## 8. Projektstruktur (alle abzugebenden Dateien)
 
 ```
-ddl/        Hive DDLs (one file per table) + MongoDB indexes
-ingest/     Airflow image: downloader, DDL runner, DAGs
-spark/jobs/ PySpark jobs (raw_ingest, raw_to_final, final_to_mongo)
-backend/    Node.js + Express + Mongoose API
-frontend/   Vite + React + Tailwind UI
-hadoop/     HDFS config;  hive/  HiveServer2 image
+ingest/dags/airflow_dag_opencellid_full.py   DAG Initial Load
+ingest/dags/airflow_dag_opencellid.py        DAG täglicher Delta Load
+ingest/download_opencellid.py                Download-Skript (OpenCellID-API)
+ingest/run_sql.py                            führt HiveQL-Dateien über PyHive aus
+ingest/apply_ddl.py                          legt Hive-Tabellen an, MSCK REPAIR
+sql/raw_ingest.sql                           HiveQL: Stage -> RAW
+spark/jobs/raw_to_final.py                   PySpark: RAW -> FINAL
+spark/jobs/final_to_mongo.py                 PySpark: FINAL -> MongoDB
+ddl/cell_towers_stage.sql                    DDL Stage-Tabelle
+ddl/cell_towers_raw.sql                      DDL RAW-Tabelle
+ddl/cell_towers_final.sql                    DDL FINAL-Tabelle
+ddl/mongo/cell_towers.schema.json            MongoDB-Schema (Validator)
+backend/                                     Express-API
+frontend/                                    React-Frontend
+docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 ```
 
-## 6. Notes / limits
+## 9. Grenzen und mögliche Erweiterungen
 
-* Development setup: single-node HDFS, HiveServer2 with an embedded Derby metastore and no authentication, Airflow `standalone` (SQLite), Spark in local mode inside the Airflow container.
-* `final_to_mongo` currently upserts the whole final layer on every run (minutes for ~5.5 M cells). An incremental variant can filter on `updated`.
-* Cells deleted at OpenCellID are not removed (diffs only contain additions/changes).
+- Entwicklungs-Setup: Single-Node-HDFS (Replikation 1), Hive mit eingebettetem Derby-Metastore ohne
+  Authentifizierung, Airflow `standalone` mit SQLite, Spark im Local Mode.
+- `raw_to_final` und `final_to_mongo` verarbeiten bei jedem Lauf den kompletten Bestand (~5,5 Mio. Zellen).
+  Inkrementell wäre möglich (nur Zellen mit neuem `updated` upserten).
+- Bei OpenCellID gelöschte Zellen werden nicht entfernt (Diffs enthalten nur Neuzugänge/Änderungen).
+- `catchup=False`: Wenn die Umgebung mehrere Tage aus ist, werden die verpassten Diffs nicht automatisch
+  nachgeladen (manuell per `airflow dags backfill` möglich).
+- `range` ist eine Schätzung aus Crowd-Sourcing-Messungen, keine echte Funkplanung. Das Ergebnis ist daher
+  eine Abschätzung, keine garantierte Netzqualität.
