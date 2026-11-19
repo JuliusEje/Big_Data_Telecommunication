@@ -4,10 +4,11 @@ Business rules
   * key of a cell = (radio, mcc, net, area, cell); the NEWEST row wins: highest `updated`, then the
     newer delivery date, then diff before full dump on the same date. So a newer diff overrides the
     full dump and a later diff overrides an earlier one.
-  * rows without a valid key or with unusable coordinates are dropped
-    (lat outside -90..90, lon outside -180..180, or exactly 0/0).
+  * rows without a valid key or with unusable coordinates are dropped: radio not in GSM/UMTS/LTE/NR/CDMA,
+    mcc outside 0..999, missing net/area/cell, lat outside -90..90, lon outside -180..180, or exactly 0/0.
   * columns `changeable` and `averagesignal` are dropped (not needed for coverage).
-  * types are cast (INT/BIGINT/DOUBLE); missing range/samples become 0.
+  * types are cast (INT/BIGINT/DOUBLE); missing, non-numeric or negative range/samples become 0.
+  * these rules match the MongoDB validator, which stays strict as the last line of defence.
   * stored as Parquet, partitioned by radio, sorted by key inside the files.
 """
 import os
@@ -20,6 +21,14 @@ BASE = os.environ.get("OPENCELLID_HDFS_BASE", "hdfs://namenode:8020/user/hadoop/
 RAW, FINAL = f"{BASE}/raw", f"{BASE}/final"
 RAW_COLS = ["mcc", "net", "area", "cell", "unit", "lon", "lat", "range", "samples",
             "changeable", "created", "updated", "averagesignal"]
+# Same value rules as the MongoDB validator (ddl/mongo/cell_towers.schema.json): FINAL only holds data
+# the end-user DB accepts, so the strict validator never fails on a "normal" bad row.
+RADIOS = ["GSM", "UMTS", "LTE", "NR", "CDMA"]
+
+
+def non_negative(col):
+    v = F.col(col).cast("int")
+    return F.when(v >= 0, v).otherwise(F.lit(0)).alias(col)  # NULL (missing/non-numeric) -> 0 as well
 
 
 def main():
@@ -39,13 +48,14 @@ def main():
         F.col("unit").cast("int").alias("unit"),
         F.col("lon").cast("double").alias("lon"),
         F.col("lat").cast("double").alias("lat"),
-        F.coalesce(F.col("range").cast("int"), F.lit(0)).alias("range"),
-        F.coalesce(F.col("samples").cast("int"), F.lit(0)).alias("samples"),
+        # missing, non-numeric or negative -> 0 ("unknown"); a negative radius/count is physically impossible
+        non_negative("range"),
+        non_negative("samples"),
         F.col("created").cast("long").alias("created"),
         F.col("updated").cast("long").alias("updated"),
     )
     valid = typed.filter(
-        F.col("mcc").isNotNull() & F.col("net").isNotNull() & F.col("area").isNotNull()
+        F.col("radio").isin(RADIOS) & F.col("mcc").between(0, 999) & F.col("net").isNotNull() & F.col("area").isNotNull()
         & F.col("cell").isNotNull() & F.col("lon").between(-180, 180) & F.col("lat").between(-90, 90)
         & ~((F.col("lon") == 0) & (F.col("lat") == 0))
     )

@@ -205,9 +205,12 @@ Business Rules:
 
 Business Rules:
 1. **Merge:** Full-Dump und alle Diffs werden gemeinsam gelesen; `radio` und `batch` kommen aus den Ordnernamen.
-2. **Typisierung:** Cast nach INT / BIGINT / DOUBLE; fehlende oder ungültige `range`/`samples` werden zu 0.
+2. **Typisierung:** Cast nach INT / BIGINT / DOUBLE; fehlende, nicht numerische oder **negative**
+   `range`/`samples` werden zu 0 (= unbekannt), da ein negativer Radius bzw. eine negative Messanzahl physikalisch unmöglich ist.
 3. **Bereinigung:** Zeilen werden verworfen, wenn
-   - ein Schlüsselfeld (`mcc`, `net`, `area`, `cell`) fehlt oder nicht numerisch ist,
+   - `radio` nicht GSM, UMTS, LTE, NR oder CDMA ist,
+   - `mcc` nicht im Bereich 0..999 liegt,
+   - ein Schlüsselfeld (`net`, `area`, `cell`) fehlt oder nicht numerisch ist,
    - `lat` außerhalb von −90..90 oder `lon` außerhalb von −180..180 liegt,
    - die Koordinate genau 0/0 ist („Null Island“ = fehlende Position).
 4. **Deduplizierung:** Schlüssel = (radio, mcc, net, area, cell). Per Window-Funktion (`row_number`) gewinnt
@@ -248,6 +251,8 @@ Business Rules (Enhance + Export):
 - **Upsert** (`ReplaceOne(..., upsert=True)`) in Batches à 1000 Dokumenten pro Spark-Partition → idempotent, keine Duplikate bei Wiederholung.
 - Vor dem Schreiben wird der `$jsonSchema`-Validator aus `ddl/mongo/cell_towers.schema.json` gesetzt
   (`validationLevel=strict`, `validationAction=error`) → fehlerhafte Dokumente lassen den Task fehlschlagen statt falsche Daten zu speichern.
+  Die Bereinigungsregeln in `raw_to_final` entsprechen genau diesem Schema: Spark bereinigt die Daten,
+  MongoDB ist die letzte Kontrollinstanz. Schlägt der Validator trotzdem an, liegt ein Fehler im ETL vor.
 - Indizes `2dsphere` auf `location` und `{mcc, net}` werden (idempotent) angelegt.
 
 ---
