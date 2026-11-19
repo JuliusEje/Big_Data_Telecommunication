@@ -1,21 +1,12 @@
 import { Router } from 'express';
 import CellTower from '../models/CellTower.js';
-import {
-  MAX_SEARCH_M, RADIOS, scoreCandidates, RATIO_CUTOFF, RANGE_FLOOR_M,
-} from '../lib/scoring.js';
+import { MAX_SEARCH_M, RADIOS, RANGE_FLOOR_M, rateCoverage } from '../lib/scoring.js';
 
 const router = Router();
 
-// Quality = how many towers of that radio type cover the point (distance <= tower range).
-// Tweak the thresholds here.
-export function quality(towers) {
-  if (towers >= 4) return 'very good';
-  if (towers >= 2) return 'good';
-  if (towers === 1) return 'poor';
-  return 'none';
-}
-
 // GET /api/coverage?lat=52.2544&lon=13.4369[&mcc=262&net=2]
+// -> { lat, lon, result: { GSM: { quality, cells, effective_cells }, UMTS: {...}, LTE: {...} } }
+// The rating rule is documented in ../lib/scoring.js.
 router.get('/', async (req, res, next) => {
   try {
     const lat = Number(req.query.lat);
@@ -31,11 +22,9 @@ router.get('/', async (req, res, next) => {
       if (v !== undefined && /^\d+$/.test(String(v))) operator[key] = Number(v);
     }
 
-    // One pass over the geo index: candidates within MAX_SEARCH_M, distance computed
-    // by $geoNear. Only cells that could possibly cover the point survive the ratio
-    // cutoff (d <= RATIO_CUTOFF * max(range, RANGE_FLOOR_M)), everything the JS
-    // scorer needs travels through the pipeline in one round trip.
-    const docs = await CellTower.aggregate([
+    // One pass over the 2dsphere index: GSM/UMTS/LTE cells within MAX_SEARCH_M (filtered inside
+    // $geoNear), then only the cells whose range actually reaches the point.
+    const cells = await CellTower.aggregate([
       {
         $geoNear: {
           near: { type: 'Point', coordinates: [lon, lat] },
@@ -43,37 +32,14 @@ router.get('/', async (req, res, next) => {
           maxDistance: MAX_SEARCH_M,
           spherical: true,
           key: 'location',
+          query: { ...operator, radio: { $in: RADIOS } },
         },
       },
-      { $match: { ...operator, radio: { $in: RADIOS } } },
-      {
-        $match: {
-          $expr: {
-            $lte: ['$distance', { $multiply: [RATIO_CUTOFF, { $max: [{ $toLong: '$range' }, RANGE_FLOOR_M] }] }],
-          },
-        },
-      },
-      {
-        $project: {
-          _id: 0, radio: 1, mcc: 1, net: 1, area: 1, cell: 1,
-          range: 1, samples: 1, updated: 1, distance: 1,
-        },
-      },
+      { $match: { $expr: { $lt: ['$distance', { $max: [{ $toLong: '$range' }, RANGE_FLOOR_M] }] } } },
+      { $project: { _id: 0, radio: 1, range: 1, samples: 1, updated: 1, distance: 1 } },
     ]);
 
-    // Legacy per-radio tower counts (still used by the existing UI breakdown).
-    const covering = docs.filter((d) => d.distance <= Math.max(d.range, RANGE_FLOOR_M));
-    const counts = Object.fromEntries(RADIOS.map((r) => [r, 0]));
-    for (const d of covering) counts[d.radio] += 1;
-
-    const candidates = docs.map((d) => ({ ...d, range: Number(d.range) }));
-
-    res.json({
-      lat,
-      lon,
-      ...scoreCandidates(candidates),
-      result: Object.fromEntries(RADIOS.map((r) => [r, { towers: counts[r], quality: quality(counts[r]) }])),
-    });
+    res.json({ lat, lon, result: rateCoverage(cells) });
   } catch (err) {
     next(err);
   }

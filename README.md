@@ -277,44 +277,58 @@ Code: [`backend/src`](backend/src)
 
 ### 5.1 Abdeckungsregel (`/api/coverage`)
 
-1. Eingabe prüfen: `lat` ∈ [−90, 90], `lon` ∈ [−180, 180], sonst HTTP 400. `mcc`/`net` nur als Ganzzahl
+Code: [`backend/src/lib/scoring.js`](backend/src/lib/scoring.js) (Regel) und
+[`backend/src/routes/coverage.js`](backend/src/routes/coverage.js) (Abfrage).
+
+1. **Eingabe prüfen:** `lat` ∈ [−90, 90], `lon` ∈ [−180, 180], sonst HTTP 400. `mcc`/`net` nur als Ganzzahl
    (Schutz gegen NoSQL-Injection).
-2. MongoDB-Aggregation mit `$geoNear` (Suchradius 100 km, `2dsphere`-Index): liefert alle GSM/UMTS/LTE-Zellen
-   in der Nähe inkl. Entfernung zum Punkt.
-3. **Abdeckung pro Technologie** (Anforderung aus der Aufgabenstellung): Eine Zelle deckt den Punkt ab,
-   wenn `Entfernung ≤ max(range, 100 m)`. Pro Radio wird gezählt:
+2. **Kandidaten suchen:** MongoDB-Aggregation mit `$geoNear` über den `2dsphere`-Index, Suchradius 100 km
+   (die größte `range` in den Daten liegt bei ~98 km). Der Filter auf GSM/UMTS/LTE (und optional Betreiber)
+   läuft direkt in `$geoNear`. Danach bleiben nur Zellen übrig, deren Reichweite den Punkt erreicht:
+   `Entfernung < max(range, 100 m)`.
+3. **Jede erreichende Zelle wird gewichtet (0..1):**
 
-   | abdeckende Zellen | Ergebnis |
+   `Gewicht = Nähe × Konfidenz × Aktualität`
+
+   | Faktor | Formel | Bedeutung |
+   |---|---|---|
+   | Nähe | `1 − (Entfernung / range)²` | 1 direkt am Mast, 0,75 bei halber Reichweite, 0 am Rand |
+   | Konfidenz | `min(1, log10(samples + 1) / log10(50))` | 1 Messung → 0,18; 10 → 0,61; ab 50 → 1 |
+   | Aktualität | 1,0 bis 1 Jahr alt, dann linear bis 0,5 nach 4 Jahren | alte Zell-IDs sind oft umgeplant oder abgeschaltet |
+
+4. **Pro Technologie** (GSM, UMTS, LTE getrennt) werden die Gewichte zu **effektiven Zellen** summiert
+   und auf die Bewertung abgebildet:
+
+   | Bedingung | Ergebnis |
    |---|---|
-   | ≥ 4 | very good (sehr gut) |
-   | 2 – 3 | good (gut) |
-   | 1 | poor (schlecht) |
-   | 0 | none (keine) |
+   | ≥ 4 effektive Zellen | very good |
+   | ≥ 2 effektive Zellen | good |
+   | mindestens eine Zelle erreicht den Punkt | poor |
+   | keine Zelle erreicht den Punkt | none |
 
-   Schwellwerte: Funktion `quality()` in `backend/src/routes/coverage.js`.
+**Begründung:** Eine einzelne Zelle hat begrenzte Kapazität und bietet keine Ausfallsicherheit. Bei vielen
+Nutzern (z. B. einem Konzert) reicht selbst ein Mast direkt nebenan nicht aus, deshalb ergibt eine Zelle
+höchstens „poor“. Gleichzeitig zählt nicht jede Zelle gleich viel: Eine Zelle am Rand ihrer Reichweite,
+mit wenigen Messungen oder mit veralteten Daten zählt nur anteilig. Vier solcher schwachen Zellen ergeben
+also kein „very good“.
 
-4. **Zusätzlicher Gesamt-Score 0–100** (`backend/src/lib/scoring.js`): Für jede Kandidatenzelle wird ein Score berechnet aus
-   - *Nähe:* `exp(−2,2 · r²)` mit `r = Entfernung / max(range, 100 m)`, 0 ab `r > 1,5`,
-   - *Technologie-Gewicht:* LTE 0,85 · UMTS 0,45 · GSM 0,2,
-   - *Konfidenz:* `log10(samples+1) / log10(50)`, max. 1 (wenige Messungen = unsicher),
-   - *Aktualität:* 1,0 bis 1 Jahr alt, danach linear bis 0,5 nach 4 Jahren.
+**Grenzen:** `range` und Position sind bei OpenCellID Schätzungen aus Crowd-Sourcing-Messungen, keine
+Funkplanung. Sektoren eines Masts (meist 3) sind eigene Zellen mit eigener Kapazität und zählen einzeln,
+auch wenn in der Regel nur ein Sektor in Richtung des Punkts strahlt. Daten zur Auslastung gibt es nicht.
+Das Ergebnis ist daher eine Abschätzung.
 
-   Die beste Zelle ist die „Best Serving Cell“. Für mehrere überlappende LTE/NR-Zellen gibt es bis zu +10 %
-   Bonus. Stufen: ≥ 70 Excellent, ≥ 45 Good, ≥ 20 Fair, ≥ 1 Poor, sonst No Coverage. Zusätzlich werden
-   Hinweise (Caveats) ausgegeben, z. B. bei wenigen Messungen oder veralteten Daten.
-   Unit-Tests: `node --test src/lib/scoring.test.js` (12 Tests).
+Alle Stellschrauben (Schwellwerte, Gewichte) stehen als Konstanten am Anfang von `scoring.js`.
+Unit-Tests: `node --test src/lib/scoring.test.js` (9 Tests).
 
-Beispielantwort (gekürzt):
+Beispielantwort:
 
 ```json
 {
-  "lat": 52.2544, "lon": 13.4369,
-  "overall_score": 83, "quality_tier": "Excellent",
-  "best_serving_cell": { "cellid": "262-2-49205-52209172", "radio": "LTE", "distance_m": 2794 },
+  "lat": 52.254409790039, "lon": 13.436965942383,
   "result": {
-    "GSM":  { "towers": 49, "quality": "very good" },
-    "UMTS": { "towers": 2,  "quality": "good" },
-    "LTE":  { "towers": 81, "quality": "very good" }
+    "GSM":  { "quality": "very good", "cells": 49, "effective_cells": 20.08 },
+    "UMTS": { "quality": "poor",      "cells": 2,  "effective_cells": 1.44 },
+    "LTE":  { "quality": "very good", "cells": 81, "effective_cells": 31.36 }
   }
 }
 ```
@@ -325,8 +339,8 @@ Code: [`frontend/src/App.jsx`](frontend/src/App.jsx) (React + Tailwind, Vite-Dev
 
 - Eingabefelder **Latitude** und **Longitude** und Button **Check Cell Coverage!** (wie im Mockup der Aufgabe).
 - Ruft `GET /api/coverage` auf, liest also aus der Endnutzer-Datenbank.
-- Zeigt GSM / UMTS / LTE farbig an (grün = very good, gelb = good, rot = poor), dazu Gesamt-Score,
-  Best Serving Cell, Hinweise und die Antwortzeit.
+- Zeigt GSM / UMTS / LTE farbig an (grün = very good, gelb = good, rot = poor, grau = none) und die
+  Antwortzeit. Beim Überfahren einer Bewertung mit der Maus wird die Anzahl der (effektiven) Zellen angezeigt.
 
 ---
 
