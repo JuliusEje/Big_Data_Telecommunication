@@ -103,7 +103,7 @@ Eine Zelle ist eindeutig durch **(radio, mcc, net, area, cell)** identifiziert.
 | `telecom.cell_towers_final` | [`ddl/cell_towers_final.sql`](ddl/cell_towers_final.sql) | Hive External Table, PARQUET, `PARTITIONED BY (radio)` |
 | MongoDB `cell_towers` | [`ddl/mongo/cell_towers.schema.json`](ddl/mongo/cell_towers.schema.json) | `$jsonSchema`-Validator (strict) |
 
-MongoDB-Indizes (angelegt in `spark/jobs/final_to_mongo.py`):
+MongoDB-Indizes (bei jedem Lauf in `spark/jobs/final_to_mongo.py` auf der Staging-Collection gebaut):
 `{ location: "2dsphere" }` für die Umkreissuche und `{ mcc: 1, net: 1 }` für Betreiberfilter.
 
 ### 3.2 Schema FINAL vs. RAW (Reduktion)
@@ -238,7 +238,7 @@ Radio dient als Plausibilitätskontrolle.
 
 | | |
 |---|---|
-| Operator | `BashOperator` → `spark-submit --master local[2]` |
+| Operator | `BashOperator` → `spark-submit --master local[4]` (4 parallele MongoDB-Verbindungen) |
 | Skript | [`spark/jobs/final_to_mongo.py`](spark/jobs/final_to_mongo.py) (PySpark + PyMongo) |
 | Eingabe | FINAL-Layer (Parquet) |
 | Ausgabe | MongoDB `telecom.cell_towers` |
@@ -248,18 +248,66 @@ Business Rules (Enhance + Export):
   - `location` = GeoJSON-Punkt `{type: "Point", coordinates: [lon, lat]}` → ermöglicht die Umkreissuche über den `2dsphere`-Index,
   - `createdAt` / `updatedAt` = echte Datumswerte (UTC) zusätzlich zu den Unix-Zeitstempeln,
   - deterministische `_id` = `radio-mcc-net-area-cell`.
-- **Upsert** (`ReplaceOne(..., upsert=True)`) in Batches à 1000 Dokumenten pro Spark-Partition → idempotent, keine Duplikate bei Wiederholung.
-- **Mark-and-Sweep:** Jedes geschriebene Dokument erhält die ID des aktuellen Laufs (`etlRun`). Nach dem
-  erfolgreichen Schreiben werden alle Dokumente mit einer anderen `etlRun` gelöscht, also Zellen, die nicht
-  mehr im FINAL-Layer stehen (z. B. durch eine neue Bereinigungsregel). Damit spiegelt MongoDB immer exakt
-  den FINAL-Layer wider und ist genauso selbstkorrigierend. Sicherung: gelöscht wird nur, wenn die Anzahl
-  der geschriebenen Dokumente der Zeilenanzahl in FINAL entspricht (sonst würde z. B. ein leerer FINAL-Layer
-  die Datenbank leeren).
-- Vor dem Schreiben wird der `$jsonSchema`-Validator aus `ddl/mongo/cell_towers.schema.json` gesetzt
-  (`validationLevel=strict`, `validationAction=error`) → fehlerhafte Dokumente lassen den Task fehlschlagen statt falsche Daten zu speichern.
+- **Collection-Swap („Batch View Swap“):**
+  1. Alle FINAL-Zeilen werden per `insert_many` (Batches à 5000, eine Verbindung pro Spark-Partition) in eine
+     leere Collection `cell_towers_staging` geschrieben, noch ohne Indizes.
+  2. Kontrolle: Die Staging-Collection muss genau so viele Dokumente enthalten wie FINAL Zeilen hat.
+  3. Die Indizes (`2dsphere` auf `location`, `{mcc, net}`) werden einmal über den vollständigen Bestand gebaut.
+  4. `renameCollection` mit `dropTarget` tauscht `cell_towers_staging` **atomar** gegen `cell_towers`; die alte
+     Collection wird dabei gelöscht.
+
+  Vorteile: Das Backend sieht immer entweder den kompletten alten oder den kompletten neuen Stand, nie eine
+  Mischung. Zellen, die nicht mehr im FINAL-Layer stehen (z. B. durch eine neue Bereinigungsregel), sind
+  automatisch weg, d. h. MongoDB spiegelt FINAL exakt wider und ist genauso selbstkorrigierend. Schlägt
+  ein Schritt vor dem Tausch fehl, bleibt die Live-Collection unverändert. Wiederholte Läufe liefern dasselbe
+  Ergebnis (idempotent).
+- Die Staging-Collection wird mit dem `$jsonSchema`-Validator aus `ddl/mongo/cell_towers.schema.json` angelegt
+  (`validationLevel=strict`, `validationAction=error`), der beim Umbenennen erhalten bleibt → fehlerhafte
+  Dokumente lassen den Task fehlschlagen statt falsche Daten zu speichern.
   Die Bereinigungsregeln in `raw_to_final` entsprechen genau diesem Schema: Spark bereinigt die Daten,
   MongoDB ist die letzte Kontrollinstanz. Schlägt der Validator trotzdem an, liegt ein Fehler im ETL vor.
-- Indizes `2dsphere` auf `location` und `{mcc, net}` werden (idempotent) angelegt.
+- Läuft im Moment des Tauschs gerade eine Backend-Abfrage auf der alten Collection, bricht MongoDB sie mit
+  `QueryPlanKilled` ab. Das Backend wiederholt die Abfrage dann einmal auf der neuen Collection
+  (`backend/src/lib/swapRetry.js`), der Nutzer merkt davon nichts.
+
+**Laufzeit (gemessen, 5.548.232 Dokumente):**
+
+| Variante | Laufzeit |
+|---|---|
+| vorher: Upsert (`ReplaceOne`) in die bestehende Collection + Mark-and-Sweep, 2 Kerne | 134 s bzw. 465 s (stark schwankend: MongoDB muss jedes Dokument suchen, ersetzen und alle Indizes pflegen) |
+| Collection-Swap, 2 Kerne | 71 s |
+| Collection-Swap, 4 Kerne (eingesetzt) | 53 s bzw. 56 s |
+
+Davon entfallen ca. 28 s auf das Lesen von FINAL und den Aufbau der Dokumente in Spark und ca. 12–15 s auf
+den Indexaufbau. Mehr als 4 Kerne bringen kaum noch etwas und treiben MongoDB nahe an sein Speicherlimit
+von 2,5 GB.
+
+**Trade-offs des Collection-Swaps:**
+
+1. **Die Collection darf nur gelesen werden.** Beim Tausch wird `cell_towers` komplett aus dem FINAL-Layer
+   neu aufgebaut. Alles, was zwischendurch auf anderem Weg in die Collection geschrieben wurde, z. B. von
+   Nutzern über Frontend → Backend → MongoDB, wäre beim nächsten Lauf ohne Warnung verloren. Deshalb bietet
+   das Backend für `cell_towers` nur lesende Endpunkte (`GET`) an. Sollen Nutzer später Daten erfassen
+   (z. B. eigene Empfangsmessungen), gehören diese in eine **eigene Collection**, die nicht getauscht wird,
+   oder sie werden als zusätzliche Quelle in den RAW-Layer übernommen und laufen dann regulär durch die Pipeline.
+2. **Nur für eine begrenzte Datenmenge geeignet.** Jeder Lauf baut den kompletten Bestand neu auf, auch wenn
+   sich nur ~1,5 % geändert haben (ca. 86.000 von 5,5 Mio. Zellen pro Diff). Die Laufzeit wächst ungefähr
+   linear mit der Datenmenge, und während des Tauschs liegen die Daten doppelt vor (Speicherplatz und
+   Arbeitsspeicher von MongoDB). Bei 5,5 Mio. Zellen (ca. 55 s) ist das kein Problem. Der Ansatz stößt an seine
+   Grenze, wenn der Neuaufbau einen großen Teil des Zeitfensters zwischen zwei Läufen braucht oder kein Platz
+   für eine zweite Kopie vorhanden ist.
+3. **Alternative bei großen Datenmengen: inkrementeller Load mit gelegentlichem Komplett-Neuaufbau.**
+   - `raw_to_final` merkt sich pro Zelle, aus welcher Lieferung (`batch`) der gültige Datensatz stammt.
+   - `final_to_mongo` schreibt per Upsert **nur die Zellen der aktuellen Lieferung** (Delta statt Gesamtbestand).
+   - Gelöschte bzw. ungültig gewordene Zellen werden explizit entfernt: Spark vergleicht den neuen mit dem
+     vorherigen FINAL-Stand (Anti-Join auf den Schlüssel) und löscht die fehlenden `_id`s in MongoDB.
+   - Weil ein reiner Delta-Load nicht selbstkorrigierend ist (geänderte Regeln wirken nicht auf alte Daten),
+     läuft zusätzlich **gelegentlich**, z. B. wöchentlich oder nach einer Regeländerung, der Komplett-Neuaufbau
+     per Collection-Swap.
+
+   Nachteil: deutlich mehr Logik und Zustand (vorheriger FINAL-Stand), und MongoDB kann zwischen zwei
+   Komplett-Läufen vom FINAL-Layer abweichen, wenn ein Delta-Lauf fehlschlägt. Bei der aktuellen Datenmenge
+   überwiegt daher der einfache Komplett-Neuaufbau.
 
 ---
 
@@ -415,10 +463,12 @@ Kontrolle: `docker compose exec namenode hdfs fsck /user/hadoop/opencellid` → 
 - Entwicklungs-Setup: alles auf einem Rechner (beide DataNodes teilen sich dieselbe Festplatte), Hive mit eingebettetem Derby-Metastore ohne
   Authentifizierung, Airflow `standalone` mit SQLite, Spark im Local Mode.
 - `raw_to_final` und `final_to_mongo` verarbeiten bei jedem Lauf bewusst den kompletten Bestand
-  (~5,5 Mio. Zellen, ca. 23 s bzw. 75 s), obwohl ein Diff nur ~86.000 Zeilen hat. Vorteil: Wie eine
+  (~5,5 Mio. Zellen, ca. 23 s bzw. 55 s), obwohl ein Diff nur ~86.000 Zeilen hat. Vorteil: Wie eine
   „Batch View“ wird alles aus dem unveränderlichen RAW-Layer neu berechnet, sodass Korrekturen an den
   Regeln automatisch auch auf alte Daten wirken. Ein rein inkrementeller Load wäre schneller, würde aber
   nicht mehr gültige Zellen in MongoDB zurücklassen.
+- Der Collection-Swap setzt voraus, dass `cell_towers` nur gelesen wird, und eignet sich nur, solange der
+  Komplett-Neuaufbau schnell genug ist. Trade-offs und Alternative (inkrementeller Load): siehe Task 6.
 - Bei OpenCellID gelöschte Zellen werden nicht entfernt, weil die Diffs nur Neuzugänge/Änderungen enthalten
   und solche Zellen daher auch im FINAL-Layer bleiben.
 - `catchup=True` + `max_active_runs=1`: War die Umgebung mehrere Tage aus, legt der Scheduler beim

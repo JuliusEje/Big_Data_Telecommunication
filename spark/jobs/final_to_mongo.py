@@ -3,16 +3,20 @@
 Enhancements for later querying
   * GeoJSON `location` point (2dsphere index) for the coverage query,
   * real date fields `createdAt` / `updatedAt` (UTC) next to the epoch numbers,
-  * deterministic `_id` = radio-mcc-net-area-cell, written with upserts -> idempotent.
-Mark-and-sweep: every document written in this run gets `etlRun` = run id; afterwards all documents
-with another `etlRun` (cells that are no longer in FINAL, e.g. dropped by a new cleaning rule) are
-deleted. So MongoDB always mirrors FINAL exactly - the end-user DB is self-correcting like FINAL.
-The sweep only runs if the number of documents written equals the FINAL row count.
-The collection has a strict $jsonSchema validator (ddl/mongo/cell_towers.schema.json); a document that
-violates it makes the job fail instead of storing bad data.
+  * deterministic `_id` = radio-mcc-net-area-cell.
+
+Load strategy: collection swap ("batch view swap")
+  1. load every FINAL row into an empty staging collection (plain bulk inserts, no indexes yet),
+  2. check that the staging collection holds exactly as many documents as FINAL has rows,
+  3. build the indexes once on the complete data,
+  4. atomically rename staging -> cell_towers (the old collection is dropped in the same step).
+The backend sees either the complete old or the complete new data, never a mix. Cells that are no
+longer in FINAL disappear automatically, so MongoDB always mirrors FINAL exactly. If anything fails
+before step 4, the live collection is untouched.
+
+The staging collection gets the strict $jsonSchema validator (ddl/mongo/cell_towers.schema.json); a
+document that violates it makes the job fail instead of storing bad data. The validator is kept on rename.
 """
-import datetime as dt
-import functools
 import json
 import os
 
@@ -24,78 +28,75 @@ FINAL = f"{BASE}/final"
 MONGO_URI = os.environ["MONGO_URI"]
 MONGO_DB = os.environ.get("MONGO_DB", "telecom")
 COLLECTION = os.environ.get("MONGO_COLLECTION", "cell_towers")
-BATCH = 1000
+STAGING = f"{COLLECTION}_staging"
+BATCH = 5000
 SCHEMA_FILE = os.environ.get("MONGO_SCHEMA_FILE", "/opt/airflow/ddl/mongo/cell_towers.schema.json")
 
 
-def ensure_collection():
-    """Create the collection with schema validation, or update the validator if it already exists.
-    The schema lives in ddl/mongo/cell_towers.schema.json (strict: invalid documents are rejected)."""
-    from pymongo import MongoClient
-
-    validator = json.load(open(SCHEMA_FILE))
-    client = MongoClient(MONGO_URI)
-    db = client[MONGO_DB]
-    options = dict(validator=validator, validationLevel="strict", validationAction="error")
-    if COLLECTION in db.list_collection_names():
-        db.command("collMod", COLLECTION, **options)
-    else:
-        db.create_collection(COLLECTION, **options)
-    client.close()
+def create_staging(db):
+    """Fresh, empty staging collection with the strict schema validator (leftovers of a failed run are dropped)."""
+    db.drop_collection(STAGING)
+    db.create_collection(STAGING, validator=json.load(open(SCHEMA_FILE)),
+                         validationLevel="strict", validationAction="error")
 
 
-def write_partition(run_id, rows):
-    from pymongo import MongoClient, ReplaceOne  # imported on the worker
+def write_partition(rows):
+    from pymongo import MongoClient  # imported on the worker
 
     client = MongoClient(MONGO_URI)
-    coll = client[MONGO_DB][COLLECTION]
-    ops = []
+    coll = client[MONGO_DB][STAGING]
+    docs = []
     for r in rows:
-        key = f"{r.radio}-{r.mcc}-{r.net}-{r.area}-{r.cell}"
-        ops.append(ReplaceOne({"_id": key}, {
-            "_id": key,
+        docs.append({
+            "_id": f"{r.radio}-{r.mcc}-{r.net}-{r.area}-{r.cell}",
             "radio": r.radio, "mcc": r.mcc, "net": r.net, "area": r.area, "cell": r.cell,
             "unit": r.unit, "lon": r.lon, "lat": r.lat, "range": r.range, "samples": r.samples,
             "created": r.created, "updated": r.updated,
             "createdAt": r.createdAt, "updatedAt": r.updatedAt,
             "location": {"type": "Point", "coordinates": [r.lon, r.lat]},
-            "etlRun": run_id,
-        }, upsert=True))
-        if len(ops) >= BATCH:
-            coll.bulk_write(ops, ordered=False)
-            ops = []
-    if ops:
-        coll.bulk_write(ops, ordered=False)
+        })
+        if len(docs) >= BATCH:
+            coll.insert_many(docs, ordered=False)
+            docs = []
+    if docs:
+        coll.insert_many(docs, ordered=False)
     client.close()
 
 
 def main():
+    from pymongo import GEOSPHERE, MongoClient
+
     spark = (SparkSession.builder.appName("final_to_mongo")
              .config("spark.sql.session.timeZone", "UTC").getOrCreate())
-    ensure_collection()
+    client = MongoClient(MONGO_URI)
+    db = client[MONGO_DB]
+
     df = (spark.read.parquet(FINAL)
           .withColumn("createdAt", F.to_timestamp(F.from_unixtime("created")))
           .withColumn("updatedAt", F.to_timestamp(F.from_unixtime("updated"))))
-    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     final_rows = df.count()
-    df.foreachPartition(functools.partial(write_partition, run_id))  # raises -> task fails, no sweep
+    if final_rows == 0:
+        raise SystemExit("FINAL is empty - live collection left unchanged")
 
-    from pymongo import GEOSPHERE, MongoClient
-    client = MongoClient(MONGO_URI)
-    coll = client[MONGO_DB][COLLECTION]
+    # 1. load: one partition per core -> one parallel MongoDB connection per core
+    create_staging(db)
+    df.repartition(spark.sparkContext.defaultParallelism).foreachPartition(write_partition)
 
-    # Sweep: only if every FINAL row really arrived, otherwise (e.g. empty FINAL) we would wipe the DB.
-    written = coll.count_documents({"etlRun": run_id})
-    if final_rows == 0 or written != final_rows:
-        raise SystemExit(f"sweep skipped: FINAL has {final_rows} rows but {written} documents carry "
-                         f"etlRun={run_id}; MongoDB left unchanged apart from the upserts")
-    deleted = coll.delete_many({"etlRun": {"$ne": run_id}}).deleted_count
+    # 2. check before going live
+    loaded = db[STAGING].count_documents({})
+    if loaded != final_rows:
+        raise SystemExit(f"staging has {loaded} documents but FINAL has {final_rows} rows - "
+                         f"live collection left unchanged")
 
-    # Indexes (create_index is idempotent).
-    coll.create_index([("location", GEOSPHERE)])
-    coll.create_index([("mcc", 1), ("net", 1)])
-    print(f"final_to_mongo finished: run={run_id} upserted={written} deleted_stale={deleted} "
-          f"total={coll.estimated_document_count()} documents in {MONGO_DB}.{COLLECTION}")
+    # 3. indexes, built once on the complete data (much faster than maintaining them per insert)
+    db[STAGING].create_index([("location", GEOSPHERE)])
+    db[STAGING].create_index([("mcc", 1), ("net", 1)])
+
+    # 4. atomic switch; the old collection is dropped in the same step
+    db[STAGING].rename(COLLECTION, dropTarget=True)
+
+    print(f"final_to_mongo finished: {db[COLLECTION].estimated_document_count()} documents "
+          f"in {MONGO_DB}.{COLLECTION} (swapped in from {STAGING})")
     client.close()
     spark.stop()
 

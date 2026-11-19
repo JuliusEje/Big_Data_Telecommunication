@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import CellTower from '../models/CellTower.js';
 import { MAX_SEARCH_M, RADIOS, RANGE_FLOOR_M, rateCoverage } from '../lib/scoring.js';
+import { retryOnSwap } from '../lib/swapRetry.js';
 
 const router = Router();
 
@@ -24,7 +25,7 @@ router.get('/', async (req, res, next) => {
 
     // One pass over the 2dsphere index: GSM/UMTS/LTE cells within MAX_SEARCH_M (filtered inside
     // $geoNear), then only the cells whose range actually reaches the point.
-    const cells = await CellTower.aggregate([
+    const cells = await retryOnSwap(() => CellTower.aggregate([
       {
         $geoNear: {
           near: { type: 'Point', coordinates: [lon, lat] },
@@ -37,7 +38,7 @@ router.get('/', async (req, res, next) => {
       },
       { $match: { $expr: { $lt: ['$distance', { $max: [{ $toLong: '$range' }, RANGE_FLOOR_M] }] } } },
       { $project: { _id: 0, radio: 1, range: 1, samples: 1, updated: 1, distance: 1 } },
-    ]);
+    ]));
 
     res.json({ lat, lon, result: rateCoverage(cells) });
   } catch (err) {

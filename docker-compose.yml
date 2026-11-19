@@ -129,7 +129,7 @@ services:
       AIRFLOW_HOME: /airflow_state
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       HIVE_HOST: hive
-      # Used by the Spark task (spark/jobs/hive_to_mongo.py)
+      # Used by the Spark task (spark/jobs/final_to_mongo.py)
       MONGO_DB: ${MONGO_DB}
       MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
       # Behind a corporate proxy: mount your root CA and set SSL_CERT_FILE, e.g.

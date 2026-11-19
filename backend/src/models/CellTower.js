@@ -1,6 +1,6 @@
 import mongoose from 'mongoose';
 
-// Documents are written by the PySpark job (spark/jobs/hive_to_mongo.py).
+// Documents are written by the PySpark job (spark/jobs/final_to_mongo.py).
 const cellTowerSchema = new mongoose.Schema(
   {
     _id: String, // "mcc-net-area-cell"

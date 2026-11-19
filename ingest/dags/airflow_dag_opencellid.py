@@ -19,10 +19,10 @@ OUT_DIR = "/data"
 SQL = "/opt/airflow/sql"
 
 
-def spark(job, args=""):
+def spark(job, cores=2):
     # dfs.replication: HDFS replication is chosen by the writing client (Spark writes FINAL)
-    return (f"spark-submit --master 'local[2]' --driver-memory 1g --conf spark.hadoop.dfs.replication=2 "
-            f"{JOBS}/{job}.py {args}").strip()
+    return (f"spark-submit --master 'local[{cores}]' --driver-memory 1g --conf spark.hadoop.dfs.replication=2 "
+            f"{JOBS}/{job}.py")
 
 
 with DAG(
@@ -55,6 +55,7 @@ with DAG(
     )
     final = BashOperator(task_id="raw_to_final", bash_command=spark("raw_to_final"))
     tables = BashOperator(task_id="hive_final_partitions", bash_command=f"python3 {INGEST}/apply_ddl.py")
-    mongo = BashOperator(task_id="final_to_mongo", bash_command=spark("final_to_mongo"))
+    # 4 cores = 4 parallel MongoDB writers (6 brought MongoDB close to its 2.5 GB memory limit)
+    mongo = BashOperator(task_id="final_to_mongo", bash_command=spark("final_to_mongo", cores=4))
 
     download >> ddl >> raw >> final >> tables >> mongo

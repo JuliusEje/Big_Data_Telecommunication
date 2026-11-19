@@ -21,7 +21,6 @@
       "updated":   { "bsonType": ["int", "long", "null"] },
       "createdAt": { "bsonType": ["date", "null"] },
       "updatedAt": { "bsonType": ["date", "null"] },
-      "etlRun":    { "bsonType": "string", "description": "id of the ETL run that last wrote the document (mark-and-sweep)" },
       "location": {
         "bsonType": "object",
         "additionalProperties": false,
