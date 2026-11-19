@@ -27,7 +27,10 @@ with DAG(
     dag_id="opencellid_daily_diff",
     schedule="0 6 * * *",  # 06:00 UTC daily
     start_date=datetime(2026, 11, 1),
-    catchup=False,
+    # Missed days (stack was down) are re-run on restart, one after another: every run shares the
+    # stage table and rewrites the whole FINAL layer, so runs must never overlap.
+    catchup=True,
+    max_active_runs=1,
     # Diff may be published late -> a few retries, but fail visibly instead of looping for hours.
     dagrun_timeout=timedelta(hours=3),
     default_args={"retries": 2, "retry_delay": timedelta(minutes=10), "execution_timeout": timedelta(hours=1)},

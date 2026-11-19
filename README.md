@@ -137,6 +137,7 @@ Beide DAGs haben dieselbe Task-Kette, sie unterscheiden sich nur in der Eingabed
 download_full / download_diff ─► hive_ddl ─► raw_ingest ─► raw_to_final ─► hive_final_partitions ─► final_to_mongo
 ```
 
+Verpasste Tage werden nachgeholt (`catchup=True`), immer nur ein Lauf gleichzeitig (`max_active_runs=1`).
 Fehlerbehandlung im täglichen DAG: 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet
 veröffentlicht), `execution_timeout` 1 h pro Task, `dagrun_timeout` 3 h.
 
@@ -371,7 +372,10 @@ docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 - `raw_to_final` und `final_to_mongo` verarbeiten bei jedem Lauf den kompletten Bestand (~5,5 Mio. Zellen).
   Inkrementell wäre möglich (nur Zellen mit neuem `updated` upserten).
 - Bei OpenCellID gelöschte Zellen werden nicht entfernt (Diffs enthalten nur Neuzugänge/Änderungen).
-- `catchup=False`: Wenn die Umgebung mehrere Tage aus ist, werden die verpassten Diffs nicht automatisch
-  nachgeladen (manuell per `airflow dags backfill` möglich).
+- `catchup=True` + `max_active_runs=1`: War die Umgebung mehrere Tage aus, legt der Scheduler beim
+  Neustart für jeden verpassten Tag einen eigenen Lauf an und arbeitet sie nacheinander ab (nie parallel,
+  da alle Läufe dieselbe Stage-Tabelle und denselben FINAL-Layer nutzen). Catchup füllt nur Lücken *nach*
+  dem letzten geplanten Lauf; ältere Lücken: `airflow dags backfill -s <von> -e <bis> opencellid_daily_diff`.
+  Ältere Diffs sind bei OpenCellID evtl. nicht mehr verfügbar und jeder Download zählt zum Tageslimit des API-Keys.
 - `range` ist eine Schätzung aus Crowd-Sourcing-Messungen, keine echte Funkplanung. Das Ergebnis ist daher
   eine Abschätzung, keine garantierte Netzqualität.
