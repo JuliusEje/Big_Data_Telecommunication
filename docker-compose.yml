@@ -5,7 +5,7 @@ services:
     image: mongo:7.0   # 8.0+ crashes on Linux kernel >= 6.19 (SERVER-121912); the Docker Desktop VM uses one
     # Cap memory: by default mongod sizes its cache from the Docker VM's RAM (~3 GB), which together with
     # Hadoop/Hive/Spark got it killed during bulk upserts and the 2dsphere index build.
-    command: ["mongod", "--wiredTigerCacheSizeGB", "1"]
+    command: ["mongod", "--wiredTigerCacheSizeGB", "2"]
     mem_limit: 2500m
     restart: unless-stopped
     environment:

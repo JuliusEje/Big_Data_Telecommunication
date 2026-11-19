@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import LocationMap from './LocationMap.jsx';
 
 const RADIOS = ['GSM', 'UMTS', 'LTE'];
 const QUALITY_STYLE = {
@@ -8,24 +9,34 @@ const QUALITY_STYLE = {
   none: 'text-slate-400',
 };
 
-function formatDuration(ms) {
-  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
-}
-
 export default function App() {
   const [lat, setLat] = useState('52.254409790039');
   const [lon, setLon] = useState('13.436965942383');
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [elapsedMs, setElapsedMs] = useState(null);
+  // Map re-centers only on submit, so clicking/typing doesn't make it jump around.
+  const [focus, setFocus] = useState(() => [Number(lat), Number(lon)]);
+
+  // Marker follows the inputs as long as they parse to valid coordinates.
+  const position = useMemo(() => {
+    const la = Number(lat);
+    const lo = Number(lon);
+    if (lat === '' || lon === '' || !Number.isFinite(la) || !Number.isFinite(lo)
+        || la < -90 || la > 90 || lo < -180 || lo > 180) return null;
+    return [la, lo];
+  }, [lat, lon]);
+
+  function pick(la, lo) {
+    setLat(la.toFixed(6));
+    setLon(lo.toFixed(6));
+  }
 
   async function check(e) {
     e.preventDefault();
     setLoading(true);
     setError(null);
-    setElapsedMs(null);
-    const start = performance.now();
+    if (position) setFocus(position);
     try {
       const res = await fetch(`/api/coverage?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`);
       const body = await res.json();
@@ -35,7 +46,6 @@ export default function App() {
       setResult(null);
       setError(err.message);
     } finally {
-      setElapsedMs(performance.now() - start);
       setLoading(false);
     }
   }
@@ -43,7 +53,7 @@ export default function App() {
   const input = 'w-full rounded border-2 border-black px-4 py-3 text-xl text-black';
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-slate-200 p-6">
+    <main className="flex min-h-screen flex-col items-center justify-center gap-6 bg-slate-200 p-6">
       <form onSubmit={check} className="grid w-full max-w-3xl grid-cols-1 gap-10 rounded bg-white p-10 md:grid-cols-2">
         <div className="flex flex-col gap-4">
           <label className="text-2xl font-bold text-black" htmlFor="lat">Latitude:</label>
@@ -81,13 +91,13 @@ export default function App() {
               ))}
             </dl>
           )}
-          {elapsedMs !== null && (
-            <p className="mt-8 text-lg text-slate-600">
-              Total run time: <span className="font-bold text-black">{formatDuration(elapsedMs)}</span>
-            </p>
-          )}
         </div>
       </form>
+
+      <section className="w-full max-w-3xl rounded bg-white p-4">
+        <LocationMap position={position} focus={focus} onPick={pick} />
+        <p className="mt-2 text-sm text-slate-500">Click on the map to pick a location.</p>
+      </section>
     </main>
   );
 }
