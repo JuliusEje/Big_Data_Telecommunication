@@ -152,6 +152,10 @@ hive_ddl ─► check_baseline ─────┤                               
 `check_baseline` ist ein Branch: Der nicht gewählte Zweig wird übersprungen (*skipped*), `download_diff`
 läuft in beiden Fällen (`trigger_rule = none_failed_min_one_success`).
 
+![Airflow-DAG opencellid](docs/airflow_dag.png)
+*Täglicher Lauf (Delta Load): Im RAW-Layer liegt bereits ein Full-Dump, daher wählt `check_baseline` den
+Diff-Zweig und `download_full` / `raw_ingest_full` werden übersprungen (rosa = skipped).*
+
 Verpasste Tage werden nachgeholt (`catchup=True`), immer nur ein Lauf gleichzeitig (`max_active_runs=1`).
 Fehlerbehandlung: 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet veröffentlicht),
 `download_full` ohne Retry (jeder Versuch zählt zum API-Tageslimit), `execution_timeout` 2 h pro Task,
@@ -424,6 +428,10 @@ Code: [`frontend/src/App.jsx`](frontend/src/App.jsx) (React + Tailwind, Vite-Dev
 - Zeigt GSM / UMTS / LTE farbig an (grün = very good, gelb = good, rot = poor, grau = none) und die
   Antwortzeit. Beim Überfahren einer Bewertung mit der Maus wird die Anzahl der (effektiven) Zellen angezeigt.
 
+![Frontend](docs/frontend.png)
+*Abfrage direkt an der DHBW Stuttgart (48.784063, 9.161949): GSM und LTE „very good“, UMTS „poor“. Der Punkt lässt
+sich auch per Klick auf die Karte wählen.*
+
 ---
 
 ## 7. Starten und Vorführen
@@ -475,6 +483,7 @@ ddl/mongo/cell_towers.schema.json            MongoDB-Schema (Validator)
 tests/                                       pytest: raw_to_final, Download-Skript, DAG
 backend/                                     Express-API
 frontend/                                    React-Frontend
+docs/                                        Screenshots (Airflow-DAG, Frontend)
 docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 ```
 
