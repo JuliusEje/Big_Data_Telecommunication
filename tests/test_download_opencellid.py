@@ -1,4 +1,4 @@
-"""ingest/download_opencellid.py: skip existing files, --force re-downloads, missing diff fails."""
+"""airflow/download_opencellid.py: skip existing files, --force re-downloads, missing diff fails."""
 import gzip
 import os
 import sys

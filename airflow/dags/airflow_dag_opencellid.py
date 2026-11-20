@@ -2,7 +2,7 @@
 
 Initial load runs automatically when RAW has no full dump; afterwards only the daily diff is loaded.
 Param full_reload: download a fresh full dump ("Trigger DAG w/ config" -> {"full_reload": true}).
-Task chain: ingest/dags/opencellid_pipeline.py.
+Task chain: airflow/dags/opencellid_pipeline.py.
 """
 from datetime import datetime
 

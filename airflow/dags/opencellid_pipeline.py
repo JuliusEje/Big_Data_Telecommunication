@@ -23,7 +23,7 @@ from airflow.models.param import Param
 from airflow.operators.bash import BashOperator
 from airflow.utils.trigger_rule import TriggerRule
 
-INGEST = "/opt/airflow/ingest"
+SCRIPTS = "/opt/airflow/scripts"
 JOBS = "/opt/airflow/spark_jobs"
 JAR = "/opt/airflow/spark_jars/opencellid-spark.jar"
 OUT_DIR = "/data"
@@ -44,7 +44,7 @@ def spark_java(main_class, cores=2):
 
 
 def raw_ingest(input_path, batch):
-    return f"python3 {INGEST}/run_sql.py {SQL}/raw_ingest.sql --var input={input_path} --var batch={batch}"
+    return f"python3 {SCRIPTS}/run_sql.py {SQL}/raw_ingest.sql --var input={input_path} --var batch={batch}"
 
 
 def has_full_baseline(partitions):
@@ -75,7 +75,7 @@ def build_dag(dag_id, raw_to_final_cmd, final_to_mongo_cmd, schedule, start_date
         tags=tags,
         doc_md=doc_md,
     ) as dag:
-        ddl = BashOperator(task_id="hive_ddl", bash_command=f"python3 {INGEST}/apply_ddl.py")
+        ddl = BashOperator(task_id="hive_ddl", bash_command=f"python3 {SCRIPTS}/apply_ddl.py")
 
         @task.branch(task_id="check_baseline")
         def check_baseline(params=None):
@@ -92,7 +92,7 @@ def build_dag(dag_id, raw_to_final_cmd, final_to_mongo_cmd, schedule, start_date
 
         download_full = BashOperator(
             task_id="download_full",
-            bash_command=(f"python3 {INGEST}/download_opencellid.py --mode full --out {OUT_DIR}"
+            bash_command=(f"python3 {SCRIPTS}/download_opencellid.py --mode full --out {OUT_DIR}"
                           "{{ ' --force' if params.full_reload else '' }}"),
             env=API_KEY_ENV,
             append_env=True,
@@ -105,14 +105,14 @@ def build_dag(dag_id, raw_to_final_cmd, final_to_mongo_cmd, schedule, start_date
         )
         download_diff = BashOperator(
             task_id="download_diff",
-            bash_command=f'python3 {INGEST}/download_opencellid.py --mode diff --date "{{{{ ds }}}}" --out {OUT_DIR}',
+            bash_command=f'python3 {SCRIPTS}/download_opencellid.py --mode diff --date "{{{{ ds }}}}" --out {OUT_DIR}',
             env=API_KEY_ENV,
             append_env=True,
             trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,  # runs after the full load or without it
         )
         raw_diff = BashOperator(task_id="raw_ingest_diff", bash_command=raw_ingest(DIFF_CSV, "diff-{{ ds }}"))
         final = BashOperator(task_id="raw_to_final", bash_command=raw_to_final_cmd)
-        tables = BashOperator(task_id="hive_final_partitions", bash_command=f"python3 {INGEST}/apply_ddl.py")
+        tables = BashOperator(task_id="hive_final_partitions", bash_command=f"python3 {SCRIPTS}/apply_ddl.py")
         mongo = BashOperator(task_id="final_to_mongo", bash_command=final_to_mongo_cmd)
 
         ddl >> branch >> [download_full, download_diff]

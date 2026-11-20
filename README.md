@@ -24,10 +24,10 @@ Alle Komponenten laufen in Docker Compose.
 
 | Komponente | Technologie | Container |
 |---|---|---|
-| Orchestrierung | Apache Airflow 2.10 (`standalone`) | `ingest` |
+| Orchestrierung | Apache Airflow 2.10 (`standalone`) | `airflow` |
 | Verteiltes Dateisystem | HDFS (Hadoop 3.4.1, 1 NameNode + 2 DataNodes, Replikationsfaktor 2) | `namenode`, `datanode`, `datanode2` |
 | SQL auf HDFS | Apache Hive 4.0 (HiveServer2, Tez Local Mode) | `hive` |
-| Transformation | PySpark 3.5 (Local Mode im Airflow-Container) | `ingest` |
+| Transformation | PySpark 3.5 (Local Mode im Airflow-Container) | `airflow` |
 | Endnutzer-Datenbank | MongoDB 7.0 | `mongo` |
 | Backend | Node.js 22 + Express + Mongoose | `backend` |
 | Frontend | React 19 + Vite + Tailwind CSS | `frontend` |
@@ -132,11 +132,11 @@ MongoDB-Indizes (bei jedem Lauf in `spark/jobs/final_to_mongo.py` auf der Stagin
 
 | DAG | Datei | Schedule | Spark-Jobs | Parameter |
 |---|---|---|---|---|
-| `opencellid` | [`ingest/dags/airflow_dag_opencellid.py`](ingest/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | PySpark ([`spark/jobs`](spark/jobs)) | `full_reload` (boolean, Standard `false`) |
-| `opencellid_java` | [`ingest/dags/airflow_dag_opencellid_java.py`](ingest/dags/airflow_dag_opencellid_java.py) | manuell (`schedule=None`) | Java ([`spark/java`](spark/java)) | `full_reload` (boolean, Standard `false`) |
+| `opencellid` | [`airflow/dags/airflow_dag_opencellid.py`](airflow/dags/airflow_dag_opencellid.py) | täglich 06:00 UTC (`0 6 * * *`) | PySpark ([`spark/jobs`](spark/jobs)) | `full_reload` (boolean, Standard `false`) |
+| `opencellid_java` | [`airflow/dags/airflow_dag_opencellid_java.py`](airflow/dags/airflow_dag_opencellid_java.py) | manuell (`schedule=None`) | Java ([`spark/java`](spark/java)) | `full_reload` (boolean, Standard `false`) |
 
 Beide DAGs werden von derselben Funktion `build_dag()` in
-[`ingest/dags/opencellid_pipeline.py`](ingest/dags/opencellid_pipeline.py) erzeugt. Sie haben also exakt
+[`airflow/dags/opencellid_pipeline.py`](airflow/dags/opencellid_pipeline.py) erzeugt. Sie haben also exakt
 dieselben Tasks und Regeln und unterscheiden sich nur im Befehl der beiden Spark-Schritte `raw_to_final`
 und `final_to_mongo` (siehe Abschnitt 11). Der Java-DAG läuft nur manuell, weil beide DAGs dieselbe
 Stage-Tabelle, denselben FINAL-Layer und dieselbe MongoDB-Collection nutzen und nie gleichzeitig laufen dürfen.
@@ -168,7 +168,7 @@ Fehlerbehandlung: 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. versp
 | | |
 |---|---|
 | Operator | `BashOperator` |
-| Skript | [`ingest/apply_ddl.py`](ingest/apply_ddl.py) (PyHive → HiveServer2) |
+| Skript | [`airflow/apply_ddl.py`](airflow/apply_ddl.py) (PyHive → HiveServer2) |
 
 Business Rules:
 - Legt die Datenbank `telecom` und alle Tabellen aus `ddl/*.sql` an (`CREATE ... IF NOT EXISTS` → idempotent).
@@ -193,7 +193,7 @@ Business Rules:
 | | |
 |---|---|
 | Operator | `BashOperator` |
-| Skript | [`ingest/download_opencellid.py`](ingest/download_opencellid.py) (`--mode full [--force]` bzw. `--mode diff --date {{ ds }}`) |
+| Skript | [`airflow/download_opencellid.py`](airflow/download_opencellid.py) (`--mode full [--force]` bzw. `--mode diff --date {{ ds }}`) |
 | Eingabe | OpenCellID-API |
 | Ausgabe | `/data/cell_towers.csv(.gz)` bzw. `/data/diff/OCID-diff-cell-export-<ds>-T000000.csv(.gz)` |
 
@@ -213,7 +213,7 @@ Business Rules:
 | | |
 |---|---|
 | Operator | `BashOperator` |
-| Skript | [`ingest/run_sql.py`](ingest/run_sql.py) führt [`sql/raw_ingest.sql`](sql/raw_ingest.sql) aus (HiveQL über PyHive) |
+| Skript | [`airflow/run_sql.py`](airflow/run_sql.py) führt [`sql/raw_ingest.sql`](sql/raw_ingest.sql) aus (HiveQL über PyHive) |
 | Parameter | `input` = Pfad der CSV, `batch` = `full-<Downloaddatum>` bzw. `diff-<ds>` |
 | Ausgabe | `telecom.cell_towers_raw`, Partition `radio=<R>/batch=<batch>` |
 
@@ -266,7 +266,7 @@ Business Rules:
 
 | | |
 |---|---|
-| Skript | [`ingest/apply_ddl.py`](ingest/apply_ddl.py) (wie Task 1) |
+| Skript | [`airflow/apply_ddl.py`](airflow/apply_ddl.py) (wie Task 1) |
 
 Zweck: Nach dem Neuschreiben des FINAL-Layers werden die Partitionen per `MSCK REPAIR TABLE` in Hive
 registriert, sodass `telecom.cell_towers_final` sofort abfragbar ist. Die ausgegebene Zeilenanzahl pro
@@ -443,7 +443,7 @@ docker compose up --build
 
 | URL | Dienst |
 |---|---|
-| http://localhost:8080 | Airflow (User `admin`, Passwort: `docker compose exec ingest cat /airflow_state/standalone_admin_password.txt`) |
+| http://localhost:8080 | Airflow (User `admin`, Passwort: `docker compose exec airflow cat /airflow_state/standalone_admin_password.txt`) |
 | http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen; unter *Datanodes* beide DataNodes, bei jeder Datei *Replication 2*) |
 | http://localhost:10002 | HiveServer2-Web-UI |
 | http://localhost:3000/api/health | Backend |
@@ -466,12 +466,12 @@ SELECT radio, COUNT(*) FROM telecom.cell_towers_final GROUP BY radio;
 ## 8. Projektstruktur (alle abzugebenden Dateien)
 
 ```
-ingest/dags/opencellid_pipeline.py           gemeinsame Task-Kette beider DAGs (build_dag)
-ingest/dags/airflow_dag_opencellid.py        DAG (Initial Load automatisch + täglicher Delta Load), PySpark
-ingest/dags/airflow_dag_opencellid_java.py   gleicher DAG mit den Java-Spark-Jobs (manuell)
-ingest/download_opencellid.py                Download-Skript (OpenCellID-API)
-ingest/run_sql.py                            führt HiveQL-Dateien über PyHive aus
-ingest/apply_ddl.py                          legt Hive-Tabellen an, MSCK REPAIR
+airflow/dags/opencellid_pipeline.py           gemeinsame Task-Kette beider DAGs (build_dag)
+airflow/dags/airflow_dag_opencellid.py        DAG (Initial Load automatisch + täglicher Delta Load), PySpark
+airflow/dags/airflow_dag_opencellid_java.py   gleicher DAG mit den Java-Spark-Jobs (manuell)
+airflow/download_opencellid.py                Download-Skript (OpenCellID-API)
+airflow/run_sql.py                            führt HiveQL-Dateien über PyHive aus
+airflow/apply_ddl.py                          legt Hive-Tabellen an, MSCK REPAIR
 sql/raw_ingest.sql                           HiveQL: Stage -> RAW
 spark/jobs/raw_to_final.py                   PySpark: RAW -> FINAL
 spark/jobs/final_to_mongo.py                 PySpark: FINAL -> MongoDB
@@ -516,8 +516,8 @@ Kontrolle: `docker compose exec namenode hdfs fsck /user/hadoop/opencellid` → 
 | Abdeckungsregel | [`backend/src/lib/scoring.test.js`](backend/src/lib/scoring.test.js) | alle Faktoren und Schwellwerte der Bewertung |
 
 ```bash
-docker compose exec ingest python -m pytest /opt/airflow/tests   # 46 Tests (PySpark im Local Mode)
-docker compose build ingest                                       # baut das Java-Jar, 12 JUnit-Tests
+docker compose exec airflow python -m pytest /opt/airflow/tests   # 46 Tests (PySpark im Local Mode)
+docker compose build airflow                                       # baut das Java-Jar, 12 JUnit-Tests
 docker compose exec backend npm test                              # 9 Tests
 ```
 
@@ -526,7 +526,7 @@ docker compose exec backend npm test                              # 9 Tests
 Die beiden Spark-Schritte gibt es zusätzlich als Java-Port ([`spark/java`](spark/java), Maven,
 `de.dhbw.opencellid.RawToFinal` und `FinalToMongo`). Die Business Rules sind identisch: `RawToFinal.buildFinal`
 entspricht `build_final` in `raw_to_final.py` und wird mit denselben Testfällen geprüft (JUnit bzw. pytest).
-Das Jar wird beim Bauen des `ingest`-Images in einer eigenen Maven-Stage erzeugt (`ingest/Dockerfile`, Stage
+Das Jar wird beim Bauen des `airflow`-Images in einer eigenen Maven-Stage erzeugt (`airflow/Dockerfile`, Stage
 `jar`). Spark selbst kommt zur Laufzeit aus der PySpark-Installation (gleiche Version 3.5.3), im Jar steckt nur
 der MongoDB-Treiber.
 

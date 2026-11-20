@@ -1,4 +1,4 @@
-"""ingest/dags: both DAGs (PySpark + Java) - structure, initial-load branch and full_reload parameter."""
+"""airflow/dags: both DAGs (PySpark + Java) - structure, initial-load branch and full_reload parameter."""
 from pathlib import Path
 
 import pytest

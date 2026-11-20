@@ -1,4 +1,4 @@
-# Flow: OpenCellID API -> ingest (Airflow) -> Hive/HDFS -> PySpark (also in Airflow) -> MongoDB -> backend -> frontend
+# Flow: OpenCellID API -> airflow -> Hive/HDFS -> PySpark (also in Airflow) -> MongoDB -> backend -> frontend
 # Dev stack. For production images build with `target: prod` (see Dockerfiles).
 services:
   mongo:
@@ -118,11 +118,11 @@ services:
       retries: 20
       start_period: 90s
 
-  ingest:
+  airflow:
     build:
-      context: ./ingest
+      context: ./airflow
       additional_contexts:
-        sparkjava: ./spark/java   # Java Spark jobs, built into the image (ingest/Dockerfile, stage "jar")
+        sparkjava: ./spark/java   # Java Spark jobs, built into the image (airflow/Dockerfile, stage "jar")
         certs: ./certs
     restart: unless-stopped
     environment:
@@ -147,6 +147,11 @@ services:
       - airflow_state:/airflow_state
     ports:
       - "8080:8080"
+    # Don't start Airflow until HiveServer2 answers (healthcheck above); otherwise the first DAG task
+    # (hive_ddl) hits "Could not connect" and sits in up_for_retry.
+    depends_on:
+      hive:
+        condition: service_healthy
 
 volumes:
   namenode_data:

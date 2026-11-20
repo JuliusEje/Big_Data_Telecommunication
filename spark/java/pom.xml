@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Java port of spark/jobs/*.py. Built inside the ingest image (ingest/Dockerfile, stage "jar");
+<!-- Java port of spark/jobs/*.py. Built inside the airflow image (airflow/Dockerfile, stage "jar");
      Spark itself is provided by the pyspark installation there, only the MongoDB driver is shaded in. -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -12,7 +12,7 @@
   <packaging>jar</packaging>
 
   <properties>
-    <!-- must match the runtime in the ingest container: pyspark 3.5.3 (Scala 2.12) on OpenJDK 17 -->
+    <!-- must match the runtime in the airflow container: pyspark 3.5.3 (Scala 2.12) on OpenJDK 17 -->
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <spark.version>3.5.3</spark.version>

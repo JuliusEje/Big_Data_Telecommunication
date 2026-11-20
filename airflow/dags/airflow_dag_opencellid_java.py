@@ -4,7 +4,7 @@
 Manual only (schedule=None): both DAGs share the stage table, the FINAL layer and the MongoDB collection,
 so they must never run at the same time. Trigger with a logical date whose diff is published, e.g.
     airflow dags trigger opencellid_java -e 2026-11-18T12:00:00
-Task chain: ingest/dags/opencellid_pipeline.py.
+Task chain: airflow/dags/opencellid_pipeline.py.
 """
 from datetime import datetime
 
