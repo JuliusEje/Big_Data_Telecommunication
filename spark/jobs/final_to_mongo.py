@@ -1,4 +1,4 @@
-"""FINAL -> MongoDB: enhance and load via collection swap. Business rules: README 4.2, Task 7."""
+"""FINAL -> MongoDB: enhance and load via collection swap. Business rules: README 4, final_to_mongo."""
 import json
 import os
 

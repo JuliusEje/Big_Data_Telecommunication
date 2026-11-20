@@ -1,4 +1,4 @@
-"""RAW -> FINAL: merge full dump + diffs, clean, de-duplicate, reduce. Business rules: README 4.2, Task 5."""
+"""RAW -> FINAL: merge full dump + diffs, clean, de-duplicate, reduce. Business rules: README 4, raw_to_final."""
 import os
 
 from pyspark.sql import SparkSession, Window
