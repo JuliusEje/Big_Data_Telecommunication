@@ -1,9 +1,8 @@
 import mongoose from 'mongoose';
 
-// Documents are written by the PySpark job (spark/jobs/final_to_mongo.py).
 const cellTowerSchema = new mongoose.Schema(
   {
-    _id: String, // "mcc-net-area-cell"
+    _id: String,
     radio: String,
     mcc: Number,
     net: Number,
@@ -18,7 +17,7 @@ const cellTowerSchema = new mongoose.Schema(
     updatedAt: Date,
     location: {
       type: { type: String, enum: ['Point'] },
-      coordinates: [Number], // [lon, lat]
+      coordinates: [Number], // GeoJSON order: [lon, lat]
     },
   },
   { collection: 'cell_towers', versionKey: false },

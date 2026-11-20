@@ -1,7 +1,3 @@
--- FINAL layer: full dump + all diffs merged, cleaned, de-duplicated (one row per cell), typed,
--- reduced to the columns needed for coverage queries, stored as Parquet partitioned by radio.
---   /user/hadoop/opencellid/final/radio=GSM/part-*.parquet
--- Written by spark/jobs/raw_to_final.py.
 CREATE EXTERNAL TABLE IF NOT EXISTS telecom.cell_towers_final (
   mcc     INT,
   net     INT,

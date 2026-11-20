@@ -22,7 +22,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Business rules of RawToFinal.buildFinal - same cases as tests/test_raw_to_final.py. */
+/** Same cases as tests/test_raw_to_final.py. */
 class RawToFinalTest {
 
     private static SparkSession spark;
@@ -41,7 +41,7 @@ class RawToFinalTest {
         spark.stop();
     }
 
-    /** A valid GSM row; override fields by name, e.g. row("range", "-5"). */
+    /** Valid GSM row; override fields by name, e.g. row("range", "-5"). */
     private static Row row(String... overrides) {
         Map<String, String> v = new HashMap<>(Map.ofEntries(
                 Map.entry("mcc", "262"), Map.entry("net", "2"), Map.entry("area", "801"), Map.entry("cell", "1795"),

@@ -1,19 +1,4 @@
-"""Shared task chain of the OpenCellID DAGs (airflow_dag_opencellid.py = PySpark, airflow_dag_opencellid_java.py
-= Java). Both DAGs are built here, so they only differ in the command of the two Spark steps.
-
-  hive_ddl          create Hive tables from ddl/*.sql, MSCK REPAIR
-  check_baseline    branch: is there a full dump in RAW (or was full_reload requested)?
-  download_full     only without baseline / on full_reload: download + unpack cell_towers.csv.gz
-  raw_ingest_full   HiveQL: full dump -> raw/radio=*/batch=full-<download date>/
-  download_diff     download + unpack the diff for {{ ds }}
-  raw_ingest_diff   HiveQL: diff -> raw/radio=*/batch=diff-<ds>/
-  raw_to_final      Spark: merge full dump(s) + all diffs, clean, de-duplicate -> final/ (Parquet)
-  hive_final_partitions  MSCK REPAIR on FINAL, sanity counts
-  final_to_mongo    Spark: enhance + collection swap into MongoDB
-
-Param full_reload (default false): download a fresh full dump even if a baseline exists.
-See README.md for the business rules of each step.
-"""
+"""Shared task chain of both DAGs; they differ only in the commands of the two Spark steps."""
 import os
 from datetime import datetime, timedelta
 
@@ -39,7 +24,6 @@ def pyspark(job, cores=2):
 
 
 def spark_java(main_class, cores=2):
-    # same spark-submit resources as pyspark(), so runtimes are comparable
     return f"{SPARK_SUBMIT.format(cores=cores)} --class de.dhbw.opencellid.{main_class} {JAR}"
 
 
@@ -48,7 +32,6 @@ def raw_ingest(input_path, batch):
 
 
 def has_full_baseline(partitions):
-    """True if any RAW partition (e.g. 'radio=GSM/batch=full-2026-11-09') comes from a full dump."""
     return any("/batch=full-" in p for p in partitions)
 
 
@@ -96,11 +79,11 @@ def build_dag(dag_id, raw_to_final_cmd, final_to_mongo_cmd, schedule, start_date
                           "{{ ' --force' if params.full_reload else '' }}"),
             env=API_KEY_ENV,
             append_env=True,
-            retries=0,  # the full dump counts against the daily API quota
+            retries=0,  # every attempt counts against the daily API quota
         )
         raw_full = BashOperator(
             task_id="raw_ingest_full",
-            # batch = date the dump was downloaded (file mtime), not the run date
+            # batch = download date (file mtime), not the run date: a reused older dump must not look newer
             bash_command=raw_ingest(f"{OUT_DIR}/cell_towers.csv", f"full-$(date -u -r {FULL_GZ} +%F)"),
         )
         download_diff = BashOperator(
@@ -108,7 +91,7 @@ def build_dag(dag_id, raw_to_final_cmd, final_to_mongo_cmd, schedule, start_date
             bash_command=f'python3 {SCRIPTS}/download_opencellid.py --mode diff --date "{{{{ ds }}}}" --out {OUT_DIR}',
             env=API_KEY_ENV,
             append_env=True,
-            trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,  # runs after the full load or without it
+            trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,  # also runs when the full branch was skipped
         )
         raw_diff = BashOperator(task_id="raw_ingest_diff", bash_command=raw_ingest(DIFF_CSV, "diff-{{ ds }}"))
         final = BashOperator(task_id="raw_to_final", bash_command=raw_to_final_cmd)

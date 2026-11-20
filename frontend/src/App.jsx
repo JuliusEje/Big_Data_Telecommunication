@@ -18,7 +18,6 @@ export default function App() {
   // Map re-centers only on submit, so clicking/typing doesn't make it jump around.
   const [focus, setFocus] = useState(() => [Number(lat), Number(lon)]);
 
-  // Marker follows the inputs as long as they parse to valid coordinates.
   const position = useMemo(() => {
     const la = Number(lat);
     const lo = Number(lon);

@@ -2,7 +2,6 @@ import { useEffect } from 'react';
 import { CircleMarker, MapContainer, TileLayer, useMap, useMapEvents } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 
-// Re-centers the map whenever the given position changes (e.g. after a coverage check).
 function Recenter({ position }) {
   const map = useMap();
   useEffect(() => {
@@ -16,7 +15,6 @@ function ClickToPick({ onPick }) {
   return null;
 }
 
-// OpenStreetMap view of the queried location. `position` is [lat, lon] or null.
 // CircleMarker avoids Leaflet's default PNG marker icons, which break under Vite bundling.
 export default function LocationMap({ position, focus, onPick }) {
   return (

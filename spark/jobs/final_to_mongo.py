@@ -1,22 +1,4 @@
-"""Step 3 - ENHANCE + EXPORT: FINAL layer (HDFS Parquet) -> MongoDB (end-user database).
-
-Enhancements for later querying
-  * GeoJSON `location` point (2dsphere index) for the coverage query,
-  * real date fields `createdAt` / `updatedAt` (UTC) next to the epoch numbers,
-  * deterministic `_id` = radio-mcc-net-area-cell.
-
-Load strategy: collection swap ("batch view swap")
-  1. load every FINAL row into an empty staging collection (plain bulk inserts, no indexes yet),
-  2. check that the staging collection holds exactly as many documents as FINAL has rows,
-  3. build the indexes once on the complete data,
-  4. atomically rename staging -> cell_towers (the old collection is dropped in the same step).
-The backend sees either the complete old or the complete new data, never a mix. Cells that are no
-longer in FINAL disappear automatically, so MongoDB always mirrors FINAL exactly. If anything fails
-before step 4, the live collection is untouched.
-
-The staging collection gets the strict $jsonSchema validator (ddl/mongo/cell_towers.schema.json); a
-document that violates it makes the job fail instead of storing bad data. The validator is kept on rename.
-"""
+"""FINAL -> MongoDB: enhance and load via collection swap. Business rules: README 4.2, Task 7."""
 import json
 import os
 
@@ -34,14 +16,13 @@ SCHEMA_FILE = os.environ.get("MONGO_SCHEMA_FILE", "/opt/airflow/ddl/mongo/cell_t
 
 
 def create_staging(db):
-    """Fresh, empty staging collection with the strict schema validator (leftovers of a failed run are dropped)."""
-    db.drop_collection(STAGING)
+    db.drop_collection(STAGING)  # leftovers of a failed run
     db.create_collection(STAGING, validator=json.load(open(SCHEMA_FILE)),
                          validationLevel="strict", validationAction="error")
 
 
 def write_partition(rows):
-    from pymongo import MongoClient  # imported on the worker
+    from pymongo import MongoClient  # imported on the executor
 
     client = MongoClient(MONGO_URI)
     coll = client[MONGO_DB][STAGING]
@@ -78,21 +59,20 @@ def main():
     if final_rows == 0:
         raise SystemExit("FINAL is empty - live collection left unchanged")
 
-    # 1. load: one partition per core -> one parallel MongoDB connection per core
+    # one partition per core -> one parallel MongoDB connection per core
     create_staging(db)
     df.repartition(spark.sparkContext.defaultParallelism).foreachPartition(write_partition)
 
-    # 2. check before going live
     loaded = db[STAGING].count_documents({})
     if loaded != final_rows:
         raise SystemExit(f"staging has {loaded} documents but FINAL has {final_rows} rows - "
                          f"live collection left unchanged")
 
-    # 3. indexes, built once on the complete data (much faster than maintaining them per insert)
+    # built once after the load: much faster than maintaining them on every insert
     db[STAGING].create_index([("location", GEOSPHERE)])
     db[STAGING].create_index([("mcc", 1), ("net", 1)])
 
-    # 4. atomic switch; the old collection is dropped in the same step
+    # atomic switch, drops the old collection; the backend never sees a half-loaded state
     db[STAGING].rename(COLLECTION, dropTarget=True)
 
     print(f"final_to_mongo finished: {db[COLLECTION].estimated_document_count()} documents "

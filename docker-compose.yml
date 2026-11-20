@@ -1,10 +1,7 @@
-# Flow: OpenCellID API -> airflow -> Hive/HDFS -> PySpark (also in Airflow) -> MongoDB -> backend -> frontend
-# Dev stack. For production images build with `target: prod` (see Dockerfiles).
 services:
   mongo:
-    image: mongo:7.0   # 8.0+ crashes on Linux kernel >= 6.19 (SERVER-121912); the Docker Desktop VM uses one
-    # Cap memory: by default mongod sizes its cache from the Docker VM's RAM (~3 GB), which together with
-    # Hadoop/Hive/Spark got it killed during bulk upserts and the 2dsphere index build.
+    image: mongo:7.0   # 8.0+ stürzt auf Linux-Kernel >= 6.19 ab (Docker-Desktop-VM)
+    # Speicher begrenzen, sonst wird MongoDB neben Hadoop/Hive/Spark beim Bulk-Load und Indexaufbau beendet
     command: ["mongod", "--wiredTigerCacheSizeGB", "2"]
     mem_limit: 2500m
     restart: unless-stopped
@@ -15,7 +12,7 @@ services:
     volumes:
       - mongo_data:/data/db
     ports:
-      - "127.0.0.1:27017:27017"   # localhost only; remove if not needed
+      - "127.0.0.1:27017:27017"
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
@@ -59,7 +56,6 @@ services:
     image: apache/hadoop:3.4.1
     user: root
     restart: unless-stopped
-    # Format HDFS on first start only (the volume is empty then), then run the namenode.
     command:
       - bash
       - -c
@@ -68,7 +64,7 @@ services:
     volumes:
       - namenode_data:/tmp/hadoop-root/dfs/name
     ports:
-      - "127.0.0.1:9870:9870"   # HDFS web UI
+      - "127.0.0.1:9870:9870"
 
   datanode:
     image: apache/hadoop:3.4.1
@@ -81,7 +77,6 @@ services:
     depends_on:
       - namenode
 
-  # Second DataNode: with dfs.replication=2 every HDFS block has a copy on both DataNodes.
   datanode2:
     image: apache/hadoop:3.4.1
     user: root
@@ -99,14 +94,14 @@ services:
     restart: unless-stopped
     environment:
       SERVICE_NAME: hiveserver2
-      IS_RESUME: "true"          # schema is auto-created by DataNucleus, skip schematool
+      IS_RESUME: "true"
       SERVICE_OPTS: "-Xmx1G"
     volumes:
       - hive_metastore:/opt/hive/metastore
-      - ./data:/data:ro        # source CSVs for `LOAD DATA LOCAL INPATH` (sql/raw_ingest.sql)
+      - ./data:/data:ro
     ports:
-      - "127.0.0.1:10000:10000"  # HiveServer2 (Thrift)
-      - "127.0.0.1:10002:10002"  # HiveServer2 web UI
+      - "127.0.0.1:10000:10000"
+      - "127.0.0.1:10002:10002"
     depends_on:
       - namenode
       - datanode
@@ -122,21 +117,17 @@ services:
     build:
       context: ./airflow
       additional_contexts:
-        sparkjava: ./spark/java   # Java Spark jobs, built into the image (airflow/Dockerfile, stage "jar")
+        sparkjava: ./spark/java
         certs: ./certs
     restart: unless-stopped
     environment:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW_VAR_OPENCELLID_API_KEY: ${OPENCELLID_API_KEY}
-      # Airflow state (SQLite, logs) lives in a volume, separate from the baked-in dags/script.
       AIRFLOW_HOME: /airflow_state
       AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow/dags
       HIVE_HOST: hive
-      # Used by the Spark task (spark/jobs/final_to_mongo.py)
       MONGO_DB: ${MONGO_DB}
       MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
-      # Behind a corporate proxy: mount your root CA and set SSL_CERT_FILE, e.g.
-      # SSL_CERT_FILE: /certs/corp-root.pem   (+ volume ./certs:/certs:ro)
     volumes:
       - ./data:/data
       - ./spark/jobs:/opt/airflow/spark_jobs:ro
@@ -147,8 +138,6 @@ services:
       - airflow_state:/airflow_state
     ports:
       - "8080:8080"
-    # Don't start Airflow until HiveServer2 answers (healthcheck above); otherwise the first DAG task
-    # (hive_ddl) hits "Could not connect" and sits in up_for_retry.
     depends_on:
       hive:
         condition: service_healthy

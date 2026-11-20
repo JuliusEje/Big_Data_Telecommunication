@@ -32,11 +32,7 @@ import com.mongodb.client.model.ValidationAction;
 import com.mongodb.client.model.ValidationLevel;
 import com.mongodb.client.model.ValidationOptions;
 
-/**
- * Step 3 - ENHANCE + EXPORT: FINAL layer (HDFS Parquet) -> MongoDB via collection swap.
- * Java port of spark/jobs/final_to_mongo.py with identical logic (see that file / README 4.2):
- * load into an empty validated staging collection, check the count, build indexes, atomically rename.
- */
+/** Java port of spark/jobs/final_to_mongo.py. */
 public final class FinalToMongo {
 
     private static final String BASE = System.getenv().getOrDefault(
@@ -53,15 +49,14 @@ public final class FinalToMongo {
     private FinalToMongo() {
     }
 
-    /** Fresh, empty staging collection with the strict schema validator (leftovers of a failed run are dropped). */
     private static void createStaging(MongoDatabase db) throws IOException {
-        db.getCollection(STAGING).drop();
+        db.getCollection(STAGING).drop(); // leftovers of a failed run
         Document validator = Document.parse(Files.readString(Path.of(SCHEMA_FILE)));
         db.createCollection(STAGING, new CreateCollectionOptions().validationOptions(new ValidationOptions()
                 .validator(validator).validationLevel(ValidationLevel.STRICT).validationAction(ValidationAction.ERROR)));
     }
 
-    /** Spark timestamp -> BSON date (the driver has no codec for java.sql.Timestamp). */
+    /** The MongoDB driver has no codec for java.sql.Timestamp. */
     private static Date toDate(Timestamp ts) {
         return ts == null ? null : new Date(ts.getTime());
     }
@@ -83,7 +78,6 @@ public final class FinalToMongo {
                 .append("location", new Document("type", "Point").append("coordinates", List.of(lon, lat)));
     }
 
-    /** Runs on the executor: one MongoDB connection per partition, unordered bulk inserts. */
     private static final ForeachPartitionFunction<Row> WRITE_PARTITION = (Iterator<Row> rows) -> {
         try (MongoClient client = MongoClients.create(MONGO_URI)) {
             MongoCollection<Document> coll = client.getDatabase(MONGO_DB).getCollection(STAGING);
@@ -120,11 +114,10 @@ public final class FinalToMongo {
                 throw new IllegalStateException("FINAL is empty - live collection left unchanged");
             }
 
-            // 1. load: one partition per core -> one parallel MongoDB connection per core
+            // one partition per core -> one parallel MongoDB connection per core
             createStaging(db);
             df.repartition(spark.sparkContext().defaultParallelism()).foreachPartition(WRITE_PARTITION);
 
-            // 2. check before going live
             MongoCollection<Document> staging = db.getCollection(STAGING);
             long loaded = staging.countDocuments();
             if (loaded != finalRows) {
@@ -132,11 +125,11 @@ public final class FinalToMongo {
                         + " rows - live collection left unchanged");
             }
 
-            // 3. indexes, built once on the complete data
+            // built once after the load: much faster than maintaining them on every insert
             staging.createIndex(Indexes.geo2dsphere("location"));
             staging.createIndex(Indexes.ascending("mcc", "net"));
 
-            // 4. atomic switch; the old collection is dropped in the same step
+            // atomic switch, drops the old collection; the backend never sees a half-loaded state
             staging.renameCollection(new MongoNamespace(MONGO_DB, COLLECTION), new RenameCollectionOptions().dropTarget(true));
 
             System.out.printf("final_to_mongo (java) finished: %d documents in %s.%s (swapped in from %s)%n",

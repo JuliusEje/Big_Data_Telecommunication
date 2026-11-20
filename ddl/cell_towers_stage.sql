@@ -1,6 +1,4 @@
--- STAGE: landing table for ONE OpenCellID CSV (header line skipped). `LOAD DATA LOCAL INPATH` in
--- sql/raw_ingest.sql copies the file into /user/hadoop/opencellid/stage; it is emptied again afterwards
--- (external.table.purge makes TRUNCATE work on this external table).
+-- external.table.purge: allows TRUNCATE on this external table after each load
 CREATE EXTERNAL TABLE IF NOT EXISTS telecom.cell_towers_stage (
   radio         STRING,
   mcc           STRING,

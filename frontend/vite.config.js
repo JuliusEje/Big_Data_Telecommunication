@@ -6,7 +6,6 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
-    // In dev, forward /api to the backend container.
     proxy: { '/api': process.env.API_PROXY_TARGET || 'http://localhost:3000' },
   },
 });

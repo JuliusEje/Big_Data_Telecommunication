@@ -1,4 +1,3 @@
-"""airflow/dags: both DAGs (PySpark + Java) - structure, initial-load branch and full_reload parameter."""
 from pathlib import Path
 
 import pytest
@@ -35,7 +34,6 @@ def test_task_chain(dag):
         "hive_final_partitions": ["final_to_mongo"],
         "final_to_mongo": [],
     }
-    # must still run when the full-load branch was skipped
     assert dag.get_task("download_diff").trigger_rule == TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS
 
 
@@ -55,7 +53,7 @@ def test_spark_steps():
     assert cmd("opencellid", "final_to_mongo").endswith("/opt/airflow/spark_jobs/final_to_mongo.py")
     assert "--class de.dhbw.opencellid.RawToFinal " in cmd("opencellid_java", "raw_to_final")
     assert "--class de.dhbw.opencellid.FinalToMongo " in cmd("opencellid_java", "final_to_mongo")
-    for dag_id in DAGS:  # same resources -> comparable runtimes
+    for dag_id in DAGS:  # same resources -> comparable benchmark
         assert "local[2]" in cmd(dag_id, "raw_to_final")
         assert "local[4]" in cmd(dag_id, "final_to_mongo")
 

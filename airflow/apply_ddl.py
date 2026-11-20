@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Create/refresh the Hive tables from ddl/*.sql (one file per table, file name = table name),
-register new HDFS partitions (MSCK REPAIR TABLE) and print a row count per radio as a sanity check."""
 import os
 import re
 import sys

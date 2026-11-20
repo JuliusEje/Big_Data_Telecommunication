@@ -1,4 +1,3 @@
-"""Business rules of spark/jobs/raw_to_final.py: typing, cleaning and de-duplication."""
 import pytest
 
 pyspark = pytest.importorskip("pyspark")
@@ -30,10 +29,10 @@ def final(spark, *rows):
 
 
 def test_valid_row_is_typed_and_reduced(spark):
-    [r] = final(spark, row(cell="4294967296"))  # LTE-sized cell id > 2^31
+    [r] = final(spark, row(cell="4294967296"))  # LTE cell ids exceed 2^31
     assert r == {"radio": "GSM", "mcc": 262, "net": 2, "area": 801, "cell": 4294967296, "unit": 0,
                  "lon": 13.27, "lat": 52.52, "range": 1000, "samples": 9,
-                 "created": 1282569574, "updated": 1300155341}  # changeable, averagesignal, batch dropped
+                 "created": 1282569574, "updated": 1300155341}
 
 
 @pytest.mark.parametrize("bad", [

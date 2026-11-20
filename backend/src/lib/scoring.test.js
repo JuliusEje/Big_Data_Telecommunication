@@ -1,5 +1,3 @@
-// Run with: node --test src/lib/scoring.test.js
-// Mock OpenCellID records exercising every factor of the coverage rating.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -8,8 +6,7 @@ import {
 
 const NOW = new Date('2026-11-16T12:00:00Z').getTime();
 const YEAR = 365.25 * 24 * 3600;
-const fresh = Math.floor(NOW / 1000 - 30 * 24 * 3600); // 30 days old
-// A "perfect" cell: at the mast, 50+ samples, fresh -> weight 1.
+const fresh = Math.floor(NOW / 1000 - 30 * 24 * 3600);
 const strong = (radio, extra = {}) => ({ radio, range: 5000, samples: 100, updated: fresh, distance: 0, ...extra });
 
 test('proximity: 1 at the mast, 0.75 at half range, 0 at and beyond the edge', () => {
@@ -60,7 +57,7 @@ test('more usable cells -> better rating', () => {
 });
 
 test('weak cells count only partially: four edge cells are not "very good"', () => {
-  const edge = [1, 2, 3, 4].map(() => strong('LTE', { distance: 4500 })); // 0.19 each
+  const edge = [1, 2, 3, 4].map(() => strong('LTE', { distance: 4500 }));
   const out = rateCoverage(edge, NOW).LTE;
   assert.equal(out.cells, 4);
   assert.equal(out.quality, 'poor');
@@ -69,8 +66,8 @@ test('weak cells count only partially: four edge cells are not "very good"', () 
 test('technologies are rated independently; out-of-range and other radios are ignored', () => {
   const out = rateCoverage([
     strong('GSM'), strong('GSM'),
-    strong('LTE', { distance: 6000 }), // beyond its 5 km range
-    strong('NR'),                       // not rated
+    strong('LTE', { distance: 6000 }),
+    strong('NR'),
   ], NOW);
   assert.deepEqual(out.GSM, { quality: 'good', cells: 2, effective_cells: 2 });
   assert.deepEqual(out.LTE, { quality: 'none', cells: 0, effective_cells: 0 });

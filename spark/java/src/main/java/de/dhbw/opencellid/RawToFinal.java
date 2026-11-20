@@ -20,10 +20,7 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructField;
 import org.apache.spark.sql.types.StructType;
 
-/**
- * Step 2 - FINAL layer: merge full dump + diffs from RAW, clean, de-duplicate, reduce, optimize.
- * Java port of spark/jobs/raw_to_final.py with identical business rules (see that file / README 4.2).
- */
+/** Java port of spark/jobs/raw_to_final.py (same business rules). */
 public final class RawToFinal {
 
     private static final String BASE = System.getenv().getOrDefault(
@@ -38,13 +35,12 @@ public final class RawToFinal {
     private RawToFinal() {
     }
 
-    /** missing, non-numeric or negative -> 0 ("unknown"). */
+    /** Negative radius / sample count is physically impossible -> 0 ("unknown"), like missing values. */
     private static Column nonNegative(String name) {
         Column v = col(name).cast("int");
         return when(v.geq(0), v).otherwise(lit(0)).alias(name);
     }
 
-    /** RAW rows (all STRING, plus radio + batch) -> FINAL rows: typed, cleaned, one row per cell. */
     static Dataset<Row> buildFinal(Dataset<Row> raw) {
         Dataset<Row> typed = raw.select(
                 col("radio"), col("batch"),
@@ -66,7 +62,8 @@ public final class RawToFinal {
                         .and(col("lon").between(-180, 180)).and(col("lat").between(-90, 90))
                         .and(not(col("lon").equalTo(0).and(col("lat").equalTo(0)))));
 
-        // Tie-break on equal `updated`: newer delivery date wins; on the same date the diff wins.
+        // Tie-break on equal `updated`: newer delivery date wins; on the same date the diff wins
+        // (see raw_to_final.py for why the batch name is not compared as text).
         Column batchDate = regexp_extract(col("batch"), "(\\d{4}-\\d{2}-\\d{2})$", 1);
         Column isDiff = col("batch").startsWith("diff-").cast("int");
         WindowSpec w = Window.partitionBy("radio", "mcc", "net", "area", "cell")
@@ -84,7 +81,7 @@ public final class RawToFinal {
         SparkSession spark = SparkSession.builder().appName("raw_to_final_java")
                 .config("spark.sql.sources.partitionColumnTypeInference.enabled", "false").getOrCreate();
 
-        // radio + batch come from folder names
+        // radio + batch come from the folder names
         Dataset<Row> raw = spark.read().schema(rawSchema()).option("basePath", RAW).csv(RAW);
         long rawRows = raw.count();
 

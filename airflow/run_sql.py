@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
-"""Run a HiveQL file against HiveServer2 with PyHive.
-
-  python3 run_sql.py /opt/airflow/sql/raw_ingest.sql --var input=/data/x.csv --var batch=diff-2026-11-08
-
---var k=v becomes `SET hivevar:k=v` in the session, so the SQL file uses ${hivevar:k} exactly as it
-would with `beeline --hivevar k=v` (the same file runs unchanged in both). Statements are separated
-by ';' (the file must not contain ';' inside strings). Lines starting with '--' are comments.
-"""
+"""Run a HiveQL file via PyHive. --var k=v becomes `SET hivevar:k=v`, so the same file also runs with
+`beeline --hivevar k=v`. Statements are split on ';', so the file must not contain ';' inside strings."""
 import argparse
 import os
 import re

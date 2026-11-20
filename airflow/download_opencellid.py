@@ -1,49 +1,30 @@
 #!/usr/bin/env python3
-"""Download OpenCellID cell-tower data.
+"""Download OpenCellID cell-tower data (API key from OPENCELLID_API_KEY).
 
-Modes:
-  --mode full     one file with every country (cell_towers.csv.gz)   [default]
-  --mode country  one file per country, looping over MCC codes 200-999
-  --mode diff     the daily differential for one date (--date YYYY-MM-DD,
-                  default: yesterday UTC) -> data/diff/. Exits non-zero if the
-                  file is not published yet, so a scheduler can retry.
-
-The API key is read from the OPENCELLID_API_KEY environment variable
-(or --token). Never hardcode it in this file.
-
-Usage:
-  export OPENCELLID_API_KEY="your_key"
-  python3 download_opencellid.py --mode full
-  python3 download_opencellid.py --mode country
+  --mode full   cell_towers.csv.gz, every cell worldwide   [default]
+  --mode diff   daily differential for --date (default: yesterday UTC) -> <out>/diff/.
+                Exits non-zero if it is not published yet, so Airflow retries.
 """
 import argparse
 import datetime as dt
 import gzip
-import shutil
 import os
+import shutil
 import ssl
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 BASE_URL = "https://opencellid.org/ocid/downloads"
-# Daily differential file name on opencellid.org (type=diff).
 DIFF_NAME = "OCID-diff-cell-export-{day:%Y-%m-%d}-T000000.csv.gz"
-OUT_DIR = Path(__file__).resolve().parent / "data"
+OUT_DIR = Path("/data")
 
 
 def build_opener():
-    """Opener that still verifies certificates, but without Python 3.13+'s strict
-    X.509 mode. Corporate TLS-inspection proxies often use CA certs lacking the
-    key-usage extension, which strict mode rejects. If the chain itself is not trusted, put the
-    corporate root CA in certs/corp-ca.pem (or set OPENCELLID_CA_BUNDLE)."""
     ctx = ssl.create_default_context()
     ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
-    # Optional extra trusted CA (corporate TLS-inspection proxy such as Zscaler). Added on top of the
-    # default trust store; ignored if the file does not exist.
     extra_ca = os.environ.get("OPENCELLID_CA_BUNDLE", "/certs/corp-ca.pem")
     if os.path.isfile(extra_ca):
         ctx.load_verify_locations(cafile=extra_ca)
@@ -54,7 +35,6 @@ OPENER = build_opener()
 
 
 def fetch(token, dl_type, filename, dest, timeout=120):
-    """Download one file. Returns 'ok', 'missing', or raises on other errors."""
     query = urllib.parse.urlencode({"token": token, "type": dl_type, "file": filename})
     req = urllib.request.Request(f"{BASE_URL}?{query}", headers={"User-Agent": "Mozilla/5.0"})
     tmp = dest.with_suffix(dest.suffix + ".part")
@@ -64,12 +44,12 @@ def fetch(token, dl_type, filename, dest, timeout=120):
             while chunk := resp.read(1024 * 1024):
                 if first:
                     first = False
-                    if chunk[:2] != b"\x1f\x8b":  # not gzip -> an error message
+                    if chunk[:2] != b"\x1f\x8b":  # not gzip -> the API answered with an error text
                         tmp.unlink(missing_ok=True)
                         msg = chunk[:200].decode("utf-8", "replace").strip()
                         raise RuntimeError(f"unexpected response: {msg}")
                 f.write(chunk)
-            if first:  # empty body
+            if first:
                 tmp.unlink(missing_ok=True)
                 return "missing"
     except urllib.error.HTTPError as e:
@@ -86,8 +66,7 @@ def fetch(token, dl_type, filename, dest, timeout=120):
 
 
 def unpack(gz_path, force=False):
-    """Decompress x.csv.gz -> x.csv (streamed, so large files are fine)."""
-    out = gz_path.with_suffix("")  # strips .gz
+    out = gz_path.with_suffix("")
     if out.exists() and not force:
         print(f"  already unpacked: {out.name}")
         return out
@@ -101,10 +80,9 @@ def unpack(gz_path, force=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--mode", choices=["full", "country", "diff"], default="full")
+    p.add_argument("--mode", choices=["full", "diff"], default="full")
     p.add_argument("--token", default=os.environ.get("OPENCELLID_API_KEY"))
     p.add_argument("--out", type=Path, default=OUT_DIR)
-    p.add_argument("--delay", type=float, default=1.0, help="seconds between requests (country mode)")
     p.add_argument("--date", type=dt.date.fromisoformat, help="diff date, YYYY-MM-DD (default: yesterday UTC)")
     p.add_argument("--no-unpack", action="store_true", help="keep only the .gz files")
     p.add_argument("--delete-gz", action="store_true", help="remove the .gz after unpacking")
@@ -142,40 +120,16 @@ def main():
         print("Done.")
         return
 
-    if args.mode == "full":
-        dest = args.out / "cell_towers.csv.gz"
-        if dest.exists() and not args.force:
-            print(f"Already downloaded: {dest}")
-        else:
-            need_token()
-            print(f"Downloading full database -> {dest}")
-            if fetch(args.token, "full", "cell_towers.csv.gz", dest, timeout=600) != "ok":
-                sys.exit("Not available.")
-        finish(dest)
-        print("Done.")
-        return
-
-    ok = skipped = missing = 0
-    for mcc in range(200, 1000):
-        dest = args.out / f"{mcc}.csv.gz"
-        if dest.exists():
-            skipped += 1
-            finish(dest)
-            continue
+    dest = args.out / "cell_towers.csv.gz"
+    if dest.exists() and not args.force:
+        print(f"Already downloaded: {dest}")
+    else:
         need_token()
-        try:
-            result = fetch(args.token, "mcc", f"{mcc}.csv.gz", dest)
-        except Exception as e:
-            print(f"MCC {mcc}: error: {e}", file=sys.stderr)
-            continue
-        if result == "ok":
-            ok += 1
-            print(f"MCC {mcc}: saved ({dest.stat().st_size / 1e6:.1f} MB)")
-            finish(dest)
-        else:
-            missing += 1
-        time.sleep(args.delay)
-    print(f"Finished. downloaded={ok} already_had={skipped} no_data={missing}")
+        print(f"Downloading full database -> {dest}")
+        if fetch(args.token, "full", "cell_towers.csv.gz", dest, timeout=600) != "ok":
+            sys.exit("Not available.")
+    finish(dest)
+    print("Done.")
 
 
 if __name__ == "__main__":

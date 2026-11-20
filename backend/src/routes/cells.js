@@ -4,11 +4,10 @@ import { retryOnSwap } from '../lib/swapRetry.js';
 
 const router = Router();
 
-// Only ever build queries from validated numbers (no raw req.query objects -> no NoSQL injection).
+// Queries are only built from validated numbers, never from raw req.query objects -> no NoSQL injection
 const int = (v) => (v !== undefined && /^-?\d+$/.test(String(v)) ? Number(v) : undefined);
 const num = (v) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : undefined);
 
-// GET /api/cells?mcc=262&net=2&page=1&limit=50
 router.get('/', async (req, res, next) => {
   try {
     const filter = {};
@@ -30,7 +29,6 @@ router.get('/', async (req, res, next) => {
   }
 });
 
-// GET /api/cells/bbox?minLon=&minLat=&maxLon=&maxLat=&limit=
 router.get('/bbox', async (req, res, next) => {
   try {
     const [minLon, minLat, maxLon, maxLat] = ['minLon', 'minLat', 'maxLon', 'maxLat'].map((k) => num(req.query[k]));
@@ -47,7 +45,6 @@ router.get('/bbox', async (req, res, next) => {
   }
 });
 
-// GET /api/cells/stats  -> cell count per mcc
 router.get('/stats', async (_req, res, next) => {
   try {
     const stats = await retryOnSwap(() => CellTower.aggregate([

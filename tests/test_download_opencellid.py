@@ -1,4 +1,3 @@
-"""airflow/download_opencellid.py: skip existing files, --force re-downloads, missing diff fails."""
 import gzip
 import os
 import sys
@@ -41,10 +40,10 @@ def test_existing_full_dump_is_not_downloaded_again(monkeypatch, tmp_path, fake_
 def test_force_downloads_and_unpacks_a_fresh_dump(monkeypatch, tmp_path, fake_fetch):
     run(monkeypatch, tmp_path, "--mode", "full")
     gz = tmp_path / "cell_towers.csv.gz"
-    os.utime(gz, (0, 0))  # pretend the old dump is ancient
+    os.utime(gz, (0, 0))
     run(monkeypatch, tmp_path, "--mode", "full", "--force")
     assert len(fake_fetch) == 2
-    assert (tmp_path / "cell_towers.csv").read_text() == "radio,mcc\nGSM,2\n"  # re-unpacked, not stale
+    assert (tmp_path / "cell_towers.csv").read_text() == "radio,mcc\nGSM,2\n"
     assert gz.stat().st_mtime > 0  # mtime = download date -> batch name full-<download date>
 
 
