@@ -97,7 +97,7 @@ Bei Fehlern gibt es 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. ver
 | **Stage** | `hdfs:///user/hadoop/opencellid/stage/` | CSV | temporär: die gerade geladene Datei, danach geleert |
 | **RAW** | `hdfs:///user/hadoop/opencellid/raw/radio=<R>/batch=<full-DATUM\|diff-DATUM>/` | CSV, alle Spalten STRING | Daten exakt wie geliefert, **partitioniert nach radio** (Vorgabe) und Lieferung |
 | **FINAL** | `hdfs:///user/hadoop/opencellid/final/radio=<R>/` | Parquet, typisiert | Full-Dump + alle Diffs gemergt, bereinigt, dedupliziert, reduziert; eine Zeile pro Zelle |
-| **Endnutzer-DB** | MongoDB `telecom.cell_towers` | BSON-Dokumente | FINAL-Daten + GeoJSON-Punkt + Datumsfelder, `2dsphere`-Index |
+| **Endnutzer-DB** (end-user database) | MongoDB `telecom.cell_towers` | BSON-Dokumente | FINAL-Daten + GeoJSON-Punkt + Datumsfelder, `2dsphere`-Index |
 | **Frontend** | `http://localhost:5173` | React | Eingabe Lat/Lon → Ergebnis GSM / UMTS / LTE |
 
 ### 3.1 DDLs
@@ -276,12 +276,7 @@ teilen und nie gleichzeitig laufen dürfen.
   (Schreib-Stage ca. 24 s statt 26 s, der Rest entfällt auf Python-Driver und `count()`). Den größten Teil des Tasks macht in beiden Varianten
   MongoDB selbst aus (Inserts, Indexaufbau).
 - **Fazit:** Java ist schneller, aber nur dort deutlich, wo eigener Code Zeile für Zeile läuft. Solange ein Job nur die DataFrame-API
-  nutzt, rechnen beide Varianten in der JVM und sind praktisch gleich schnell.
-- **Entscheidung:** Der tägliche DAG bleibt bei PySpark. Java spart ca. 9 s (10 %) bei einem Lauf von 1,5 min; dafür ist der Python-Code
-  kürzer, braucht keinen Build-Schritt (Maven, Jar im Image) und ist ohne Kompilieren änderbar. Java lohnt sich erst, wenn zeilenweiser
-  Code (UDFs, `foreachPartition`) einen großen Teil der Laufzeit ausmacht, etwa bei deutlich größeren Datenmengen.
-- **Grenzen:** Nur 3 Läufe je Variante auf einem Rechner; die Streuung (±2 s) liegt aber deutlich unter der gemessenen Differenz.
-  Auf einem echten Cluster können die absoluten Werte anders ausfallen.
+  nutzt, rechnen beide Varianten in der JVM und sind praktisch gleich schnell. 
 
 ---
 
@@ -304,9 +299,13 @@ docker compose exec backend npm test                              # 9 Tests
 ## 9. Starten und Vorführen
 
 ```bash
-cp .env.example .env            # OPENCELLID_API_KEY und MONGO_ROOT_PASSWORD setzen
+cp .env.example .env            # Umgebungsvariablen setzen, mindestens OPENCELLID_API_KEY eintragen
 docker compose up --build
 ```
+
+**ETL-Workflow starten:** Neue DAGs sind in Airflow standardmäßig pausiert. In der Airflow-UI (http://localhost:8080)
+den DAG `opencellid` aktivieren (Schalter links) und mit *Trigger DAG* (▶) starten. Beim ersten Lauf wird automatisch
+der Full-Dump geladen, danach läuft der DAG täglich um 06:00 UTC.
 
 | URL | Dienst |
 |---|---|
@@ -315,16 +314,6 @@ docker compose up --build
 | http://localhost:10002 | HiveServer2-Web-UI |
 | http://localhost:3000/api/health | Backend |
 | http://localhost:5173 | Frontend |
-
-Ablauf: In Airflow den DAG `opencellid` auslösen (beim ersten Lauf lädt er automatisch zuerst den Full-Dump, für eine frische Baseline:
-„Trigger DAG w/ config“ mit `{"full_reload": true}`), währenddessen Datenquelle und Tasks erklären, danach im Frontend eine Koordinate eingeben.
-
-Kontrollabfragen in Hive (beeline):
-
-```sql
-SELECT radio, batch, COUNT(*) FROM telecom.cell_towers_raw GROUP BY radio, batch;
-SELECT radio, COUNT(*) FROM telecom.cell_towers_final GROUP BY radio;
-```
 
 ---
 
