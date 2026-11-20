@@ -36,8 +36,8 @@ Alle Komponenten laufen in Docker Compose.
 |---|---|
 | Anbieter | OpenCellID |
 | Endpunkt | `https://opencellid.org/ocid/downloads?token=<API_KEY>&type=<full\|diff>&file=<dateiname>` |
-| Full-Dump | `cell_towers.csv.gz` – alle Zellen weltweit (~120 MB gz, ~430 MB CSV, ~5,5 Mio. Zeilen) |
-| Tägliches Diff | `OCID-diff-cell-export-YYYY-MM-DD-T000000.csv.gz` – neue/geänderte Zellen eines Tages (~2 MB gz) |
+| Full-Dump | `cell_towers.csv.gz`, alle Zellen weltweit (~120 MB gz, ~430 MB CSV, ~5,5 Mio. Zeilen) |
+| Tägliches Diff | `OCID-diff-cell-export-YYYY-MM-DD-T000000.csv.gz`, neue/geänderte Zellen eines Tages (~2 MB gz) |
 | Authentifizierung | API-Key |
 | Limits | Downloads pro Key und Tag begrenzt (HTTP 429) → bereits vorhandene Dateien werden nicht erneut geladen |
 
@@ -84,7 +84,7 @@ Diff-Zweig und `download_full` / `raw_ingest_full` werden übersprungen (rosa = 
 
 `check_baseline` ist ein Branch, `download_diff` läuft in beiden Fällen (`trigger_rule = none_failed_min_one_success`).
 Verpasste Tage werden nachgeholt (`catchup=True`), immer nur ein Lauf gleichzeitig (`max_active_runs=1`).
-Bei Fehlern gibt es 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet veröffentlicht);
+Bei Fehlern gibt es 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. verspätet veröffentlicht).
 `download_full` hat keinen Retry, weil jeder Versuch zum API-Tageslimit zählt.
 
 ---
@@ -96,7 +96,7 @@ Bei Fehlern gibt es 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. ver
 | **Landing** | `./data` (Host) = `/data` (Container) | CSV / CSV.gz | heruntergeladene Originaldateien |
 | **Stage** | `hdfs:///user/hadoop/opencellid/stage/` | CSV | temporär: die gerade geladene Datei, danach geleert |
 | **RAW** | `hdfs:///user/hadoop/opencellid/raw/radio=<R>/batch=<full-DATUM\|diff-DATUM>/` | CSV, alle Spalten STRING | Daten exakt wie geliefert, **partitioniert nach radio** (Vorgabe) und Lieferung |
-| **FINAL** | `hdfs:///user/hadoop/opencellid/final/radio=<R>/` | Parquet, typisiert | Full-Dump + alle Diffs gemergt, bereinigt, dedupliziert, reduziert; eine Zeile pro Zelle |
+| **FINAL** | `hdfs:///user/hadoop/opencellid/final/radio=<R>/` | Parquet, typisiert | Full-Dump + alle Diffs gemergt, bereinigt, dedupliziert, reduziert, eine Zeile pro Zelle |
 | **Endnutzer-DB** (end-user database) | MongoDB `telecom.cell_towers` | BSON-Dokumente | FINAL-Daten + GeoJSON-Punkt + Datumsfelder, `2dsphere`-Index |
 | **Frontend** | `http://localhost:5173` | React | Eingabe Lat/Lon → Ergebnis GSM / UMTS / LTE |
 
@@ -138,42 +138,37 @@ Alle Tasks sind `BashOperator`, nur `check_baseline` ist ein Python-Branch (`@ta
 
 ### Business Rules
 
-- **Download:** idempotent (vorhandene Datei wird nicht erneut geladen, bei `full_reload` mit `--force`); Download in `.part`-Datei
-  mit atomarem Umbenennen; Antwort muss gzip sein, sonst Fehler; HTTP 404 = Diff noch nicht veröffentlicht → Task schlägt fehl → Retry.
-- **raw_ingest:** Daten bleiben unverändert (alle Spalten STRING, nur `radio` in Großbuchstaben); Zeilen ohne gültiges `radio` werden
-  verworfen; ein erneuter Lauf überschreibt nur den eigenen Batch. Der Batch-Name des Full-Dumps ist das **tatsächliche Downloaddatum**,
+- **Download:** idempotent (vorhandene Datei wird nicht erneut geladen, bei `full_reload` mit `--force`). Download in `.part`-Datei
+  mit atomarem Umbenennen. Antwort muss gzip sein, sonst Fehler. HTTP 404 = Diff noch nicht veröffentlicht → Task schlägt fehl → Retry.
+- **raw_ingest:** Daten bleiben unverändert (alle Spalten STRING, nur `radio` in Großbuchstaben). Zeilen ohne gültiges `radio` werden
+  verworfen, ein erneuter Lauf überschreibt nur den eigenen Batch. Der Batch-Name des Full-Dumps ist das **tatsächliche Downloaddatum**,
   nicht das Laufdatum, damit die Tie-Break-Regel von `raw_to_final` auch bei einem wiederverwendeten, älteren Dump stimmt.
 - **raw_to_final:**
   1. *Merge:* Full-Dump und alle Diffs werden gemeinsam gelesen.
-  2. *Typisierung:* INT / BIGINT / DOUBLE (`cell` als BIGINT, LTE-IDs > 2³¹); fehlende oder negative `range`/`samples` → 0 (unbekannt).
+  2. *Typisierung:* INT / BIGINT / DOUBLE (`cell` als BIGINT, LTE-IDs > 2³¹), fehlende oder negative `range`/`samples` → 0 (unbekannt).
   3. *Bereinigung:* verworfen werden unbekanntes `radio`, `mcc` ∉ 0..999, fehlende Schlüsselfelder, ungültige Koordinaten und exakt 0/0.
-  4. *Deduplizierung:* je Zelle gewinnt das neueste `updated`; bei Gleichstand die neuere Lieferung, am selben Tag das Diff
+  4. *Deduplizierung:* je Zelle gewinnt das neueste `updated`, bei Gleichstand die neuere Lieferung, am selben Tag das Diff
      (es enthält die Änderungen des Tages, der Full-Dump ist ein früherer Stand).
   5. *Reduktion:* `changeable` und `averagesignal` entfallen (konstant, siehe 2.2).
-  6. *Optimierung:* Parquet, partitioniert nach `radio`, sortiert nach Schlüssel; FINAL wird bei jedem Lauf komplett neu geschrieben (idempotent).
+  6. *Optimierung:* Parquet, partitioniert nach `radio`, sortiert nach Schlüssel. FINAL wird bei jedem Lauf komplett neu geschrieben (idempotent).
 - **final_to_mongo:**
   - *Anreicherung:* GeoJSON-`location` (→ `2dsphere`-Index für die Umkreissuche), `createdAt`/`updatedAt` als Datumswerte,
     deterministische `_id` = `radio-mcc-net-area-cell`, zusätzlich Index auf `{mcc, net}`.
   - *Collection-Swap:* (1) alle Zeilen per `insert_many` in eine leere Collection `cell_towers_staging` mit striktem Validator,
     (2) Dokumentanzahl = FINAL-Zeilen prüfen, (3) Indizes einmal bauen, (4) `renameCollection` tauscht atomar gegen `cell_towers`.
-  - *Vorteile:* Das Backend sieht nie einen Mischstand; MongoDB spiegelt FINAL exakt (ungültig gewordene Zellen verschwinden);
-    schlägt ein Schritt vor dem Tausch fehl, bleibt die Live-Collection unverändert; wiederholte Läufe liefern dasselbe Ergebnis.
+  - *Vorteile:* Das Backend sieht nie einen Mischstand. MongoDB spiegelt FINAL exakt (ungültig gewordene Zellen verschwinden).
+    Schlägt ein Schritt vor dem Tausch fehl, bleibt die Live-Collection unverändert. Wiederholte Läufe liefern dasselbe Ergebnis.
   - *Validator:* `ddl/mongo/cell_towers.schema.json` entspricht den Bereinigungsregeln, MongoDB ist die letzte Kontrollinstanz.
   - *Abfrage während des Tauschs:* MongoDB bricht sie mit `QueryPlanKilled` ab, das Backend wiederholt sie einmal ([`swapRetry.js`](backend/src/lib/swapRetry.js)).
 
 ### Trade-offs des Collection-Swaps
 
-1. **Nur lesender Zugriff:** Jeder Tausch baut `cell_towers` aus FINAL neu auf; anderweitig geschriebene Daten gingen verloren.
+1. **Nur lesender Zugriff:** Jeder Tausch baut `cell_towers` aus FINAL neu auf, anderweitig geschriebene Daten gingen verloren.
    Das Backend bietet deshalb nur `GET`-Endpunkte. Nutzerdaten (z. B. eigene Messungen) gehören in eine eigene Collection
    oder als zusätzliche Quelle in den RAW-Layer.
 2. **Begrenzte Datenmenge:** Jeder Lauf baut den kompletten Bestand neu auf (5,5 Mio. Zellen), obwohl ein Diff nur ~86.000 (~1,5 %)
-   enthält; die Laufzeit wächst linear, und während des Tauschs liegen die Daten doppelt vor. Bei ca. 55 s unkritisch, eine Grenze
-   ist erreicht, wenn der Neuaufbau einen großen Teil des Zeitfensters zwischen zwei Läufen braucht oder der Platz für eine zweite Kopie fehlt.
-3. **Alternative für große Datenmengen:** inkrementeller Load. Upsert nur der Zellen der aktuellen Lieferung (`raw_to_final` merkt sich
-   den `batch`), ungültig gewordene Zellen werden per Anti-Join gegen den vorherigen FINAL-Stand entfernt. Weil ein Delta-Load nicht
-   selbstkorrigierend ist (geänderte Regeln wirken nicht auf alte Daten), braucht es zusätzlich gelegentlich einen Komplett-Neuaufbau per Swap.
-   Nachteil: mehr Logik und Zustand, und MongoDB kann nach einem fehlgeschlagenen Delta-Lauf vom FINAL-Layer abweichen.
-   Bei der aktuellen Datenmenge überwiegt der einfache Komplett-Neuaufbau.
+   enthält. Die Laufzeit wächst linear, und während des Tauschs liegen die Daten doppelt vor. Bei ca. 55 s unkritisch, eine Grenze
+   ist erreicht, wenn der Neuaufbau einen großen Teil des Zeitfensters zwischen zwei Läufen braucht oder der Platz für eine zweite Kopie fehlt. 
 
 ---
 
@@ -201,7 +196,7 @@ Code: [`scoring.js`](backend/src/lib/scoring.js) (Regel) und [`coverage.js`](bac
    | Faktor | Formel | Bedeutung |
    |---|---|---|
    | Nähe | `1 − (Entfernung / range)²` | 1 direkt am Mast, 0,75 bei halber Reichweite, 0 am Rand |
-   | Konfidenz | `min(1, log10(samples + 1) / log10(50))` | 1 Messung → 0,18; 10 → 0,61; ab 50 → 1 |
+   | Konfidenz | `min(1, log10(samples + 1) / log10(50))` | 1 Messung → 0,18, 10 → 0,61, ab 50 → 1 |
    | Aktualität | 1,0 bis 1 Jahr seit `updated`, dann linear bis 0,5 nach 4 Jahren | Annahme: lange nicht gesehene Zellen sind eher umgeplant oder abgeschaltet |
 
 3. **Bewertung je Technologie:** Die Gewichte werden zu **effektiven Zellen** summiert.
@@ -225,7 +220,7 @@ Code: [`frontend/src/App.jsx`](frontend/src/App.jsx) (React + Tailwind, Vite-Dev
 
 - Eingabefelder **Latitude** und **Longitude** und Button **Check Cell Coverage!** (wie im Mockup der Aufgabe), Punkt auch per Klick auf die Karte wählbar.
 - Ruft `GET /api/coverage` auf, liest also aus der Endnutzer-Datenbank.
-- Zeigt GSM / UMTS / LTE farbig an (grün = very good, gelb = good, rot = poor, grau = none); beim Überfahren mit der Maus erscheint die Anzahl der (effektiven) Zellen.
+- Zeigt GSM / UMTS / LTE farbig an (grün = very good, gelb = good, rot = poor, grau = none). Beim Überfahren mit der Maus erscheint die Anzahl der (effektiven) Zellen.
 
 ![Frontend](docs/frontend.png)
 *Abfrage direkt an der DHBW Stuttgart (48.784063, 9.161949): GSM und LTE „very good“, UMTS „poor“.*
@@ -250,7 +245,7 @@ und treiben MongoDB nahe an sein Speicherlimit von 2,5 GB.
 ### 7.2 Benchmark: PySpark vs. Java
 
 **Fragestellung:** Ist eine Spark-Pipeline in Java schneller als in Python? Dafür gibt es einen Java-Port beider Spark-Jobs
-([`spark/java`](spark/java), Maven; `RawToFinal` und `FinalToMongo`) mit denselben Business Rules und denselben Testfällen
+([`spark/java`](spark/java), Maven, `RawToFinal` und `FinalToMongo`) mit denselben Business Rules und denselben Testfällen
 (JUnit, 12 Tests beim Image-Build). Das Jar entsteht in einer eigenen Maven-Stage des `airflow`-Images, Spark selbst kommt aus der
 PySpark-Installation (3.5.3), im Jar steckt nur der MongoDB-Treiber. Der DAG `opencellid_java` wird aus derselben Task-Kette erzeugt und
 unterscheidet sich nur in den beiden Spark-Befehlen. Er läuft nur manuell, weil beide DAGs Stage-Tabelle, FINAL-Layer und MongoDB-Collection
@@ -269,7 +264,7 @@ teilen und nie gleichzeitig laufen dürfen.
 
 **Auswertung:**
 
-- **`raw_to_final`:** Der Job nutzt nur die DataFrame-API. PySpark erzeugt daraus denselben Ausführungsplan, der in der JVM läuft wie bei Java;
+- **`raw_to_final`:** Der Job nutzt nur die DataFrame-API. PySpark erzeugt daraus denselben Ausführungsplan, der in der JVM läuft wie bei Java.
   Python steuert nur. Die gut 1 s Unterschied sind im Wesentlichen der Start des Python-Drivers und der Py4J-Brücke.
 - **`final_to_mongo`:** Hier entsteht der Hauptunterschied. In PySpark läuft `foreachPartition` mit eigenem Python-Code: Jede Zeile wird
   aus der JVM in einen Python-Worker serialisiert, dort als `dict` aufgebaut und von PyMongo nach BSON kodiert. In Java bleibt alles in der JVM
@@ -310,7 +305,7 @@ der Full-Dump geladen, danach läuft der DAG täglich um 06:00 UTC.
 | URL | Dienst |
 |---|---|
 | http://localhost:8080 | Airflow (User `admin`, Passwort: `docker compose exec airflow cat /airflow_state/standalone_admin_password.txt`) |
-| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen; unter *Datanodes* beide DataNodes, bei jeder Datei *Replication 2*) |
+| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen, unter *Datanodes* beide DataNodes, bei jeder Datei *Replication 2*) |
 | http://localhost:10002 | HiveServer2-Web-UI |
 | http://localhost:3000/api/health | Backend |
 | http://localhost:5173 | Frontend |
@@ -343,13 +338,14 @@ docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 ## 11. Offenlegung des KI-Einsatzes
 
 Der Autor erkennt die Verwendung von künstlicher Intelligenz in Form von Large Language Models beim Erstellen
-dieses Projekts an. Der Einsatz umfasst die technische Diskussion über Implementierungsmöglichkeiten sowie die
-Generierung des Codes für die gemeinsam besprochenen Lösungen. Eine kritische Reflexion und Überarbeitung des
+dieses Projekts an. Der Einsatz umfasst die technische Diskussion über Implementierungsmöglichkeiten, die
+Generierung des Codes für die gemeinsam besprochenen Lösungen sowie die sprachliche Überarbeitung dieser
+Dokumentation. Eine kritische Reflexion und Überarbeitung des
 KI-Outputs wurde durchgehend sichergestellt.
 
 | KI | Einsatzzweck |
 | --- | --- |
 | **Modell** | |
-| Claude Opus 5.5 | - Technische Diskussion von Implementierungsmöglichkeiten <br> - Codegenerierung |
+| Claude Opus 5.5 | - Technische Diskussion von Implementierungsmöglichkeiten <br> - Codegenerierung <br> - Überarbeitung der Dokumentation (Formulierung, Grammatik, Zeichensetzung) |
 | **Harness** | |
-| Claude Code (CLI) | - Technische Diskussion <br> - Codegenerierung |
+| Claude Code (CLI) | - Technische Diskussion <br> - Codegenerierung <br> - Überarbeitung der Dokumentation |
