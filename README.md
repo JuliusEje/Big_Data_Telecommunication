@@ -5,6 +5,42 @@ Thema: *Use OpenCellID Data To Estimate GSM/UMTS/LTE Coverage*
 
 ---
 
+## Schnellstart
+
+**Voraussetzungen:** Docker (Compose v2) sowie ein kostenloser API-Key von
+[OpenCellID](https://www.opencellid.org) (wird in `.env` eingetragen).
+
+1. Umgebungsvariablen setzen und Stack starten:
+
+   ```bash
+   cp .env.example .env            # Umgebungsvariablen setzen (alle Werte in .env ausfüllen)
+   docker compose up --build
+   ```
+
+2. **Bei Airflow anmelden** (http://localhost:8080): User `admin`, das Passwort wird beim Start generiert und mit
+   folgendem Befehl angezeigt:
+
+   ```bash
+   docker compose exec airflow cat /airflow_state/standalone_admin_password.txt
+   ```
+
+3. **ETL-Workflow starten:** Neue DAGs sind in Airflow standardmäßig pausiert. In der Airflow-UI
+   den DAG `opencellid` aktivieren (Schalter links) und mit *Trigger DAG* (▶) starten. Beim ersten Lauf wird automatisch
+   der Full-Dump geladen (das dauert einige Zeit), danach läuft der DAG täglich um 06:00 UTC.
+4. Nach erfolgreichem Lauf das Ergebnis im Frontend ansehen: http://localhost:5173
+
+| URL | Dienst |
+|---|---|
+| http://localhost:8080 | Airflow (Login: siehe Schritt 2) |
+| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen, unter *Datanodes* beide DataNodes, bei jeder Datei *Replication 2*) |
+| http://localhost:10002 | HiveServer2-Web-UI |
+| http://localhost:3000/api/health | Backend |
+| http://localhost:5173 | Frontend |
+
+Tests: siehe [Abschnitt 8](#8-tests). Alle abzugebenden Dateien: siehe [Abschnitt 9 (Projektstruktur)](#9-projektstruktur-alle-abzugebenden-dateien).
+
+---
+
 ## 1. Ziel und Überblick
 
 Für einen beliebigen Ort (Breitengrad, Längengrad) wird abgeschätzt, wie gut die Mobilfunkabdeckung
@@ -291,28 +327,7 @@ docker compose exec backend npm test                              # 9 Tests
 
 ---
 
-## 9. Starten und Vorführen
-
-```bash
-cp .env.example .env            # Umgebungsvariablen setzen, mindestens OPENCELLID_API_KEY eintragen
-docker compose up --build
-```
-
-**ETL-Workflow starten:** Neue DAGs sind in Airflow standardmäßig pausiert. In der Airflow-UI (http://localhost:8080)
-den DAG `opencellid` aktivieren (Schalter links) und mit *Trigger DAG* (▶) starten. Beim ersten Lauf wird automatisch
-der Full-Dump geladen, danach läuft der DAG täglich um 06:00 UTC.
-
-| URL | Dienst |
-|---|---|
-| http://localhost:8080 | Airflow (User `admin`, Passwort: `docker compose exec airflow cat /airflow_state/standalone_admin_password.txt`) |
-| http://localhost:9870 | HDFS-Web-UI (`/user/hadoop/opencellid` durchsuchen, unter *Datanodes* beide DataNodes, bei jeder Datei *Replication 2*) |
-| http://localhost:10002 | HiveServer2-Web-UI |
-| http://localhost:3000/api/health | Backend |
-| http://localhost:5173 | Frontend |
-
----
-
-## 10. Projektstruktur (alle abzugebenden Dateien)
+## 9. Projektstruktur (alle abzugebenden Dateien)
 
 ```
 airflow/dags/opencellid_pipeline.py           gemeinsame Task-Kette der DAGs (build_dag)
@@ -335,7 +350,7 @@ docker-compose.yml, */Dockerfile, hive/*.xml, hadoop/hadoop.env   Infrastruktur
 
 ---
 
-## 11. Offenlegung des KI-Einsatzes
+## 10. Offenlegung des KI-Einsatzes
 
 Der Autor erkennt die Verwendung von künstlicher Intelligenz in Form von Large Language Models beim Erstellen
 dieses Projekts an. Der Einsatz umfasst die technische Diskussion über Implementierungsmöglichkeiten, die
