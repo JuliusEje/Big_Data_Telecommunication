@@ -587,3 +587,17 @@ Gemessen am 2026-11-19, Task-Dauern laut Airflow in Sekunden (Mittelwert, in Kla
   Ältere Diffs sind bei OpenCellID evtl. nicht mehr verfügbar und jeder Download zählt zum Tageslimit des API-Keys.
 - `range` ist eine Schätzung aus Crowd-Sourcing-Messungen, keine echte Funkplanung. Das Ergebnis ist daher
   eine Abschätzung, keine garantierte Netzqualität.
+
+## 14. Offenlegung des KI-Einsatzes
+
+Der Autor erkennt die Verwendung von künstlicher Intelligenz in Form von Large Language Models beim Erstellen
+dieses Projekts an. Der Einsatz umfasst die technische Diskussion über Implementierungsmöglichkeiten sowie die
+Generierung des Codes für die gemeinsam besprochenen Lösungen. Eine kritische Reflexion und Überarbeitung des
+KI-Outputs wurde durchgehend sichergestellt.
+
+| KI | Einsatzzweck |
+| --- | --- |
+| **Modell** | |
+| Claude Opus 5.5 | - Technische Diskussion von Implementierungsmöglichkeiten <br> - Codegenerierung |
+| **Harness** | |
+| Claude Code (CLI) | - Technische Diskussion <br> - Codegenerierung |
