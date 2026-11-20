@@ -17,10 +17,15 @@ def statements(sql_file):
 def main():
     cur = hive.Connection(host=os.environ.get("HIVE_HOST", "hive"), port=10000,
                           username="hive", auth="NOSASL").cursor()
-    cur.execute("CREATE DATABASE IF NOT EXISTS telecom")
+    databases = sorted((DDL_DIR / "database").glob("*.sql"))
     files = sorted(DDL_DIR.glob("*.sql"))
-    if not files:
-        sys.exit(f"no .sql files in {DDL_DIR}")
+    if not databases or not files:
+        sys.exit(f"no .sql files in {DDL_DIR}/database or {DDL_DIR}")
+    # databases first, the table DDLs reference telecom.*
+    for f in databases:
+        for stmt in statements(f):
+            cur.execute(stmt)
+        print(f"applied database/{f.name}", flush=True)
     for f in files:
         for stmt in statements(f):
             cur.execute(stmt)

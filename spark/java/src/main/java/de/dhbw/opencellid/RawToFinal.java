@@ -29,7 +29,7 @@ public final class RawToFinal {
     private static final String FINAL = BASE + "/final";
     static final String[] RAW_COLS = {"mcc", "net", "area", "cell", "unit", "lon", "lat", "range",
             "samples", "changeable", "created", "updated", "averagesignal"};
-    // Same value rules as the MongoDB validator (ddl/mongo/cell_towers.schema.json)
+    // Same value rules as the MongoDB validator (ddl/mongo/cell_towers.json)
     private static final Object[] RADIOS = {"GSM", "UMTS", "LTE", "NR", "CDMA"};
 
     private RawToFinal() {

@@ -9,7 +9,7 @@ BASE = os.environ.get("OPENCELLID_HDFS_BASE", "hdfs://namenode:8020/user/hadoop/
 RAW, FINAL = f"{BASE}/raw", f"{BASE}/final"
 RAW_COLS = ["mcc", "net", "area", "cell", "unit", "lon", "lat", "range", "samples",
             "changeable", "created", "updated", "averagesignal"]
-# Same rules as the MongoDB validator (ddl/mongo/cell_towers.schema.json), so it never rejects a normal bad row
+# Same rules as the MongoDB validator (ddl/mongo/cell_towers.json), so it never rejects a normal bad row
 RADIOS = ["GSM", "UMTS", "LTE", "NR", "CDMA"]
 
 

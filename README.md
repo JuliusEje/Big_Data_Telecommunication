@@ -103,8 +103,8 @@ Bei Fehlern gibt es 2 Retries im Abstand von 10 Minuten (das Diff wird evtl. ver
 ### 3.1 DDLs
 
 Alle DDLs liegen im Ordner [`ddl/`](ddl), eine Datei pro Tabelle, Dateiname = Tabellenname:
-`cell_towers_stage.sql`, `cell_towers_raw.sql`, `cell_towers_final.sql` (Hive External Tables) sowie
-`mongo/cell_towers.schema.json` (MongoDB-`$jsonSchema`-Validator).
+`database/telecom.sql` (Hive-Datenbank), `cell_towers_stage.sql`, `cell_towers_raw.sql`, `cell_towers_final.sql`
+(Hive External Tables) sowie `mongo/cell_towers.json` (MongoDB-`$jsonSchema`-Validator).
 
 ### 3.2 Replikation (HDFS)
 
@@ -128,7 +128,7 @@ Alle Tasks sind `BashOperator`, nur `check_baseline` ist ein Python-Branch (`@ta
 
 | Task | Zweck | Eingabe → Ausgabe | Skript |
 |---|---|---|---|
-| `hive_ddl` | Legt Datenbank, Tabellen und Partitionen an (idempotent) | `ddl/*.sql` → Hive-Tabellen | [`apply_ddl.py`](airflow/apply_ddl.py) |
+| `hive_ddl` | Legt Datenbank, Tabellen und Partitionen an (idempotent) | `ddl/database/*.sql`, `ddl/*.sql` → Hive-Datenbank und -Tabellen | [`apply_ddl.py`](airflow/apply_ddl.py) |
 | `check_baseline` | Entscheidet, ob ein Full-Dump nötig ist | RAW-Partitionen + `full_reload` → `download_full` oder `download_diff` | [`opencellid_pipeline.py`](airflow/dags/opencellid_pipeline.py) |
 | `download_full` / `download_diff` | Lädt Full-Dump bzw. Diff des Tages und entpackt ihn | OpenCellID-API → `/data/cell_towers.csv`, `/data/diff/*.csv` | [`download_opencellid.py`](airflow/download_opencellid.py) |
 | `raw_ingest_full` / `raw_ingest_diff` | Schreibt die CSV unverändert in RAW | CSV → `cell_towers_raw` (`radio=<R>/batch=<B>`) | [`run_sql.py`](airflow/run_sql.py) + [`raw_ingest.sql`](sql/raw_ingest.sql) |
@@ -158,7 +158,7 @@ Alle Tasks sind `BashOperator`, nur `check_baseline` ist ein Python-Branch (`@ta
     (2) Dokumentanzahl = FINAL-Zeilen prüfen, (3) Indizes einmal bauen, (4) `renameCollection` tauscht atomar gegen `cell_towers`.
   - *Vorteile:* Das Backend sieht nie einen Mischstand. MongoDB spiegelt FINAL exakt (ungültig gewordene Zellen verschwinden).
     Schlägt ein Schritt vor dem Tausch fehl, bleibt die Live-Collection unverändert. Wiederholte Läufe liefern dasselbe Ergebnis.
-  - *Validator:* `ddl/mongo/cell_towers.schema.json` entspricht den Bereinigungsregeln, MongoDB ist die letzte Kontrollinstanz.
+  - *Validator:* `ddl/mongo/cell_towers.json` entspricht den Bereinigungsregeln, MongoDB ist die letzte Kontrollinstanz.
   - *Abfrage während des Tauschs:* MongoDB bricht sie mit `QueryPlanKilled` ab, das Backend wiederholt sie einmal ([`swapRetry.js`](backend/src/lib/swapRetry.js)).
 
 ### Trade-offs des Collection-Swaps
@@ -325,7 +325,7 @@ sql/raw_ingest.sql                            HiveQL: Stage -> RAW
 spark/jobs/raw_to_final.py                    PySpark: RAW -> FINAL
 spark/jobs/final_to_mongo.py                  PySpark: FINAL -> MongoDB
 spark/java/                                   Java-Port der Spark-Jobs für den Benchmark (Maven, JUnit)
-ddl/                                          DDLs: Hive-Tabellen (stage, raw, final) und MongoDB-Validator
+ddl/                                          DDLs: Hive-Datenbank, Hive-Tabellen (stage, raw, final) und MongoDB-Validator
 tests/                                        pytest: raw_to_final, Download-Skript, DAG
 backend/                                      Express-API
 frontend/                                     React-Frontend

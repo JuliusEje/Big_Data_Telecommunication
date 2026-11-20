@@ -12,7 +12,7 @@ MONGO_DB = os.environ.get("MONGO_DB", "telecom")
 COLLECTION = os.environ.get("MONGO_COLLECTION", "cell_towers")
 STAGING = f"{COLLECTION}_staging"
 BATCH = 5000
-SCHEMA_FILE = os.environ.get("MONGO_SCHEMA_FILE", "/opt/airflow/ddl/mongo/cell_towers.schema.json")
+SCHEMA_FILE = os.environ.get("MONGO_SCHEMA_FILE", "/opt/airflow/ddl/mongo/cell_towers.json")
 
 
 def create_staging(db):

@@ -44,7 +44,7 @@ public final class FinalToMongo {
     private static final String STAGING = COLLECTION + "_staging";
     private static final int BATCH = 5000;
     private static final String SCHEMA_FILE = System.getenv().getOrDefault(
-            "MONGO_SCHEMA_FILE", "/opt/airflow/ddl/mongo/cell_towers.schema.json");
+            "MONGO_SCHEMA_FILE", "/opt/airflow/ddl/mongo/cell_towers.json");
 
     private FinalToMongo() {
     }
